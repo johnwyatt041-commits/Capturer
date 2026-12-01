@@ -4,25 +4,25 @@
 
 ## ✨ 功能特性
 
-- 🖥️ **屏幕截图** — 区域截图、全屏截图，选区完成后可直接拖拽微调位置；支持高分屏与窗口/控件智能高亮吸附（Snipaste 级体验）
+- 🖥️ **屏幕截图** — 区域截图、全屏截图，选区完成后可直接拖拽微调位置；支持高分屏与窗口/控件智能高亮吸附
 - 📌 **贴图** — 截图结果贴在屏幕上，支持缩放、旋转/重置、点击穿透（「👻 穿透中 / 🔓 取消穿透」可控退出胶囊）、折叠为紧凑标签并点击展开、桌面贴图边框全局开关；支持**贴图内直接划词取字**（`T` 键切换或按住 `Shift` 拖选）；支持窗口置顶与 `PinnedWindowBadge` 图钉角标实时跟踪
-- 🗄️ **贴图储藏柜 (Pin Drawer)** — macOS Sequoia 风格高级灰金毛玻璃长条抽屉，支持多图自适应两行/滚动展示（不裁切不挤丢）、内部排序防裁剪、外部直拖入柜；支持 `Ctrl+V` 直接粘贴剪贴板图片入柜、悬停卡片快速看大图、拖出时 **右键一键切换「PNG 文件 ↔ 桌面贴图」**（切为文件时同步写入系统剪贴板）；`Ctrl+1` 全局开关防误触，本地持久化存储
+- 🗄️ **贴图储藏柜 (Pin Drawer)** — 灰金毛玻璃风格长条抽屉，支持多图自适应两行/滚动展示（不裁切不挤丢）、内部排序防裁剪、外部直拖入柜；支持 `Ctrl+V` 直接粘贴剪贴板图片入柜、悬停卡片快速看大图、拖出时 **右键一键切换「PNG 文件 ↔ 桌面贴图」**（切为文件时同步写入系统剪贴板）；`Ctrl+1` 全局开关防误触，本地持久化存储
 - 🎥 **屏幕录制** — 区域录屏与全屏录制，搭载真毛玻璃悬浮控制条，支持高分屏与多屏物理像素精准抓屏防黑边、帧率/清晰度切换、`Esc` 快捷退出、摄像头画中画、自适应视频宽高比导出预览与 MP4/GIF 高清导出
 - 📜 **滚动长截图** — 自动滚动并拼接长页面
-- ✏️ **全功能标注与图片编辑预览** — 全套 Apple SF Symbols 风格矢量图标（曜石黑 × 香槟金高对比配色），截图实时编辑栏与独立「图片编辑与预览」窗口均配备完整二级选项菜单，支持矩形/椭圆（无填充/边框填充/实心填充、圆角、色板）、直线（实线/虚线）、独立箭头（单向/双向/无箭头）、画笔（自由曲线/直线）、荧光笔（宽/不透明度/圆平头）、序号步骤标注（递增与重置）、马赛克/高斯模糊（像素平滑/粒度/笔尖）、橡皮擦（拖擦一步撤销与清空全部）、内嵌比例裁剪、**图像旋转与翻转**（左转/右转 90°、180°、水平/垂直翻转、`-180° ~ +180°` 自由角度实时预览与标注/选区同步跟随）、**类 PPT 文本框编辑**（单击自动扩宽/近右边界自动折行、拖拽拉框定宽、8 向缩放控制柄与 `Ctrl` 四角等比缩放字号、盒选中态方向键微调及拖动平移不跳字）以及整图识别/一键翻译
+- ✏️ **全功能标注与图片编辑预览** — 全套极简线框矢量图标（曜石黑 × 香槟金高对比配色），截图实时编辑栏与独立「图片编辑与预览」窗口均配备完整二级选项菜单，支持矩形/椭圆（无填充/边框填充/实心填充、圆角、色板）、直线（实线/虚线）、独立箭头（单向/双向/无箭头）、画笔（自由曲线/直线）、荧光笔（宽/不透明度/圆平头）、序号步骤标注（递增与重置）、马赛克/高斯模糊（像素平滑/粒度/笔尖）、橡皮擦（拖擦一步撤销与清空全部）、内嵌比例裁剪、**图像旋转与翻转**（左转/右转 90°、180°、水平/垂直翻转、`-180° ~ +180°` 自由角度实时预览与标注/选区同步跟随）、**类 PPT 文本框编辑**（单击自动扩宽/近右边界自动折行、拖拽拉框定宽、8 向缩放控制柄与 `Ctrl` 四角等比缩放字号、盒选中态方向键微调及拖动平移不跳字）以及整图识别/一键翻译
 - 🗃️ **截图历史记录** — 非模态独立历史管理面板（不阻塞截图与桌面交互），支持查看、搜索、大图预览、直接拖出卡片并与右键切换「PNG 文件 ↔ 贴图」联动、重新编辑、复制与保存
 - ⚙️ **偏好设置面板** — 自定义全局与标注工具栏快捷键绑定、开机自启动开关、默认存储路径、多格式保存（PNG / JPG / WebP）与质量调节
 - 🔤 **OCR 文字识别** — RapidOCR + Windows 原生 OCR + Tesseract 多引擎融合，支持小字/深色模式增强、大图滑窗切片与中/英/泰/菲多语言识别
 - 🔎 **图上取字** — 截图及贴图内自动/按需识别文字，带状态提示胶囊（自动避让工具栏）与**选区悬浮快捷操作条**（支持复制、复制并退出、Excel 表格 TSV、局部翻译、打开链接及防误退右键菜单）；支持多栏隔离与跨栏表格拖拽、`Ctrl+C` / `Enter` 复制、双击整行复制与 `Ctrl+A` 全选；深色界面自动反色增强并保留词级对齐坐标
 - 🌐 **一键翻译** — 原生高分屏矢量画布实时绘制译文（支持滚轮缩放、`1:1` / 适应窗口、拖拽同步联动、「对比原图」透视与点击单段复制）；智能剥离图标与噪声、同列字号统一、选中高亮渐变无缝融入，支持「双栏对照」与「覆盖翻译」两种模式
-- 🤖 **AI 视觉与翻译** — 智谱 AI GLM-OCR 专业多模态文字识别 + 火山引擎方舟豆包翻译（关闭思考以实现极速高准确率翻译）
+- 🤖 **AI 视觉与翻译** — 支持 **智谱 GLM（GLM-OCR / 视觉）**、**Google Gemini**、**OpenAI** 多模态文字识别，以及 **火山引擎方舟（豆包）**、**智谱 GLM**、**DeepSeek**、**Google Gemini**、**OpenAI**（含自定义 Base URL 兼容接口）智能翻译
 - 🌐 **在线翻译** — Google Translate + MyMemory 双通道翻译
 - ⌨️ **全局快捷键** — 默认 F1 截图 / F2 文字识别 / F3 贴图 / F4 录屏（可在设置中自定义），支持单实例二次启动直接唤醒截图与多层叠截图编辑
 
 ## 🚀 快速开始
 
 ### 直接使用
-从 [Releases](../../releases) 页面下载最新的 `Capture.exe`，双击运行即可。
+从 [Releases](../../releases) 页面下载最新的 `Capture-v*-Windows.zip`，解压后双击目录中的 `Capture.exe` 运行即可（目录版无需每次启动解压，冷启动更快）。
 
 ### 从源码运行
 ```bash
@@ -33,10 +33,11 @@ pip install PyQt5 mss opencv-python-headless pillow numpy keyboard pytesseract r
 python capture.py
 ```
 
-### 打包 exe
+### 打包目录版
 ```bash
-pyinstaller Capture.spec
+python -m PyInstaller Capture.spec
 ```
+产物位于 `dist/Capture/`（包含 `Capture.exe` 与 `_internal/` 依赖目录）。
 
 ## ⌨️ 快捷键
 
@@ -50,18 +51,20 @@ pyinstaller Capture.spec
 
 ## 🤖 AI 功能配置
 
-应用内置 AI 翻译和 AI 文字识别功能，识图与翻译 Token 独立配置：
+应用内置多服务商 AI 识图与 AI 翻译能力，可在「⚙️ 设置 → AI 与翻译」中按服务商独立配置并采用 Windows DPAPI 本地加密保存：
 
-- **AI 文字识别**: 接入 [智谱 AI GLM-OCR](https://docs.bigmodel.cn/cn/guide/models/vlm/glm-ocr) 专用多模态版面解析与 OCR 模型，极高识别精度。
-- **AI 智能翻译**: 接入 [火山引擎方舟平台](https://console.volcengine.com/) 豆包大模型（接入点 `ep-20260629102203-cfllm`），参数自动关闭思考以达到超低延迟与高质量翻译。
+- **AI 文字识别 (OCR)**：支持 **智谱 GLM**（默认 `glm-ocr`，也支持 `glm-4v-flash` 等）、**Google Gemini**（如 `gemini-2.5-flash`）、**OpenAI**（如 `gpt-4o-mini`）及兼容接口。
+- **AI 智能翻译**：支持 **火山引擎方舟（豆包）**、**智谱 GLM**、**DeepSeek**、**Google Gemini**、**OpenAI** 及兼容接口（可选填自定义 Base URL）。
 
-可在「⚙️ 设置」面板中直接填写各自的 API Key：
+配置示例（使用火山方舟时需自行填写控制台创建的 Endpoint ID）：
 ```json
 {
+  "ai_ocr_provider": "zhipu",
+  "ai_trans_provider": "volc",
   "zhipu_api_key": "你的智谱 AI API Key (bigmodel.cn)",
   "glm_ocr_model": "glm-ocr",
   "volc_api_key": "你的火山方舟 API Key (ARK_API_KEY)",
-  "volc_model": "ep-20260629102203-cfllm"
+  "volc_model": "你的火山方舟推理接入点 ID (ep-...)"
 }
 ```
 
@@ -75,39 +78,39 @@ pyinstaller Capture.spec
 
 ## 📄 License
 
-MIT License
+GNU General Public License v3.0 (GPL-3.0) — 详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。
 
 
 ## 🔄 自动更新（v1.3.0+）
 
 - 设置页「🔄 软件更新」和托盘菜单都可以手动「检查更新」。
 - 启动后 3 秒自动检查一次，24 小时内最多检查一次；发现新版本会弹出更新说明。
-- 点击「下载并安装」后，程序会从 GitHub Releases 下载 `Capture.exe`，校验 SHA256，然后启动内置的 `Updater.exe`：
+- 点击「下载并安装」后，程序会从 GitHub Releases 下载更新包（目录版下载 `Capture-v*-Windows.zip`，旧单文件版下载 `Capture.exe`），校验 SHA256，然后启动内置的 `Updater.exe`：
   1. 等待旧进程退出；
-  2. 备份旧版为 `Capture.exe.old`；
+  2. 备份旧版程序文件（保留用户配置、历史截图与贴图数据）；
   3. 替换并重启；
-  4. 失败时自动回滚旧版。
-- 保持绿色版：更新只替换当前目录下的 `Capture.exe`，不写注册表、不安装服务；目录需要有写权限。
-- `Updater.exe` 已内置在 `Capture.exe` 中，不需要单独下载。
+  4. 失败时自动回滚旧版，成功后自动清理旧版备份、已下载安装包与临时更新器。
+- 保持绿色版：更新只替换程序自身文件，不写注册表、不安装服务；目录需要有写权限。
+- `Updater.exe` 已内置在包内，不需要单独下载。
 
 发布新版本时：
-1. 修改 `capture.py` 顶部的 `APP_VERSION`（例如 `1.3.1`）；
-2. 先打包 `Updater.spec`，把 `dist/Updater.exe` 放到仓库根目录；
-3. 再打包 `Capture.spec`，得到新的 `dist/Capture.exe`；
-4. 在 GitHub 创建 tag `v1.3.1` 和 Release，上传 `Capture.exe`；
+1. 修改 `capture.py` 顶部的 `APP_VERSION`（例如 `1.5.8`）；
+2. 若修改了 `updater.py`，先打包 `Updater.spec`，把 `dist/Updater.exe` 复制到仓库根目录；
+3. 打包 `Capture.spec`，得到目录版产物 `dist/Capture/`，并将其压缩为 `Capture-v1.5.8-Windows.zip`；
+4. 在 GitHub 创建 tag `v1.5.8` 和 Release，上传 `Capture-v1.5.8-Windows.zip`（如需兼容老版本单文件用户自动更新，也可在 `latest.json` 中同时提供 `zip_url` 与 `asset_url`）；
 5. 可选：上传 `latest.json`（应用优先读取它，读不到再走 GitHub API）。
 
 `latest.json` 示例：
 
 ```json
 {
-  "version": "1.3.1",
-  "tag": "v1.3.1",
+  "version": "1.5.8",
+  "tag": "v1.5.8",
   "notes": "修复若干问题",
-  "asset_url": "https://github.com/johnwyatt041-commits/MuriokiCapture/releases/download/v1.3.1/Capture.exe",
-  "sha256": "安装包的 sha256",
-  "size": 104000000,
-  "page_url": "https://github.com/johnwyatt041-commits/MuriokiCapture/releases/tag/v1.3.1"
+  "zip_url": "https://github.com/johnwyatt041-commits/Capturer/releases/download/v1.5.8/Capture-v1.5.8-Windows.zip",
+  "zip_sha256": "更新包的 sha256",
+  "zip_size": 120000000,
+  "page_url": "https://github.com/johnwyatt041-commits/Capturer/releases/tag/v1.5.8"
 }
 ```
 

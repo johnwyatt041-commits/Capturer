@@ -155,8 +155,8 @@ def _is_dir_writable(path):
         return False
 
 def _resolve_data_dir(base_dir):
-    """优先使用便携目录（若可写），只读安装目录自动回落至 %LOCALAPPDATA%\\MuriokiCapture。"""
-    env_dir = os.environ.get("MURIOKI_DATA_DIR", "").strip()
+    """优先使用便携目录（若可写），只读安装目录自动回落至 %LOCALAPPDATA%\\Capture。"""
+    env_dir = os.environ.get("CAPTURE_DATA_DIR", "").strip()
     if env_dir:
         os.makedirs(env_dir, exist_ok=True)
         return env_dir
@@ -164,9 +164,9 @@ def _resolve_data_dir(base_dir):
         data_dir = base_dir
     else:
         local_root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-        data_dir = os.path.join(local_root, "MuriokiCapture")
+        data_dir = os.path.join(local_root, "Capture")
         os.makedirs(data_dir, exist_ok=True)
-    os.environ["MURIOKI_DATA_DIR"] = data_dir
+    os.environ["CAPTURE_DATA_DIR"] = data_dir
     return data_dir
 
 DATA_DIR = _resolve_data_dir(BASE_DIR)
@@ -179,11 +179,22 @@ def get_resource_path(relative_path):
             return bundle_path
     return os.path.join(BASE_DIR, relative_path)
 
+def _is_onedir_frozen():
+    """判断当前是否以 PyInstaller 目录版（onedir）模式运行。"""
+    if not getattr(sys, "frozen", False):
+        return False
+    meipass = getattr(sys, "_MEIPASS", "")
+    if not meipass:
+        return True
+    abs_base = os.path.normcase(os.path.abspath(BASE_DIR))
+    abs_meipass = os.path.normcase(os.path.abspath(meipass))
+    return abs_meipass == abs_base or abs_meipass.startswith(abs_base + os.sep)
+
 TEMP_FOLDER = os.path.join(DATA_DIR, "temp_scroll_frames")
 REC_TEMP_FOLDER = os.path.join(DATA_DIR, "temp_screen_recording")
 
 # ==========================================
-# AI 翻译与多模态识别配置 (智谱 GLM-OCR & 火山方舟豆包翻译)
+# AI 翻译与多模态识别配置 (智谱 GLM / 火山方舟 / DeepSeek / Gemini / OpenAI)
 # ==========================================
 SETTINGS_FILE = os.path.join(DATA_DIR, "capture_settings.json")
 from pin_drawer import (
@@ -200,19 +211,92 @@ from frosted_ui import FrostedBarWidget, FrostedTrayMenu, create_frosted_pixmap
 # 应用版本与在线更新
 # ==========================================
 APP_VERSION = "1.5.7"
-GITHUB_REPO = "johnwyatt041-commits/MuriokiCapture"
+GITHUB_REPO = "johnwyatt041-commits/Capturer"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_LATEST_JSON = f"https://github.com/{GITHUB_REPO}/releases/latest/download/latest.json"
-UPDATE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or BASE_DIR, "MuriokiCapture", "updates")
+UPDATE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or BASE_DIR, "Capture", "updates")
 
-# 智谱 AI 专业文档/文字识别 (GLM-OCR) 配置
+# AI 多服务商配置表（统一驱动 OCR 与 AI 翻译）
 DEFAULT_ZHIPU_OCR_MODEL = "glm-ocr"
 ZHIPU_OCR_API_URL = "https://open.bigmodel.cn/api/paas/v4/layout_parsing"
-
-# 火山引擎方舟 (Doubao 翻译) 配置
-DEFAULT_VOLC_TRANS_MODEL = "ep-20260629102203-cfllm"
+DEFAULT_VOLC_TRANS_MODEL = ""
 VOLC_ARK_API_URL = "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+
+AI_PROVIDER_SPECS = {
+    "volc": {
+        "name": "火山方舟 (豆包)",
+        "api_url": VOLC_ARK_API_URL,
+        "key_setting": "volc_api_key",
+        "env_keys": ("ARK_API_KEY", "VOLC_API_KEY"),
+        "key_placeholder": "输入火山方舟 ARK_API_KEY",
+        "trans_model_setting": "volc_model",
+        "default_trans_model": "",
+        "trans_model_placeholder": "填写推理接入点 ID（如 ep-...）或模型名",
+        "supports_thinking_disable": True,
+        "supports_ocr": False,
+    },
+    "zhipu": {
+        "name": "智谱 GLM",
+        "api_url": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+        "ocr_layout_url": ZHIPU_OCR_API_URL,
+        "key_setting": "zhipu_api_key",
+        "env_keys": ("ZHIPU_API_KEY",),
+        "key_placeholder": "输入智谱 API Key (bigmodel.cn)",
+        "trans_model_setting": "zhipu_trans_model",
+        "default_trans_model": "glm-4-flash",
+        "trans_model_placeholder": "默认 glm-4-flash",
+        "ocr_model_setting": "glm_ocr_model",
+        "default_ocr_model": DEFAULT_ZHIPU_OCR_MODEL,
+        "ocr_model_placeholder": "默认 glm-ocr（也可用 glm-4v-flash 等）",
+        "supports_thinking_disable": False,
+        "supports_ocr": True,
+    },
+    "deepseek": {
+        "name": "DeepSeek",
+        "api_url": "https://api.deepseek.com/chat/completions",
+        "key_setting": "deepseek_api_key",
+        "env_keys": ("DEEPSEEK_API_KEY",),
+        "key_placeholder": "输入 DeepSeek API Key (sk-...)",
+        "trans_model_setting": "deepseek_model",
+        "default_trans_model": "deepseek-chat",
+        "trans_model_placeholder": "默认 deepseek-chat",
+        "supports_thinking_disable": False,
+        "supports_ocr": False,
+    },
+    "gemini": {
+        "name": "Google Gemini",
+        "api_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        "key_setting": "gemini_api_key",
+        "env_keys": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        "key_placeholder": "输入 Gemini API Key (AIza...)",
+        "trans_model_setting": "gemini_trans_model",
+        "default_trans_model": "gemini-2.5-flash",
+        "trans_model_placeholder": "默认 gemini-2.5-flash",
+        "ocr_model_setting": "gemini_ocr_model",
+        "default_ocr_model": "gemini-2.5-flash",
+        "ocr_model_placeholder": "默认 gemini-2.5-flash",
+        "supports_thinking_disable": False,
+        "supports_ocr": True,
+    },
+    "openai": {
+        "name": "OpenAI（及兼容接口）",
+        "api_url": "https://api.openai.com/v1/chat/completions",
+        "key_setting": "openai_api_key",
+        "env_keys": ("OPENAI_API_KEY",),
+        "key_placeholder": "输入 OpenAI API Key (sk-...)",
+        "trans_model_setting": "openai_trans_model",
+        "default_trans_model": "gpt-4o-mini",
+        "trans_model_placeholder": "默认 gpt-4o-mini",
+        "ocr_model_setting": "openai_ocr_model",
+        "default_ocr_model": "gpt-4o-mini",
+        "ocr_model_placeholder": "默认 gpt-4o-mini",
+        "supports_thinking_disable": False,
+        "supports_ocr": True,
+    },
+}
+AI_OCR_PROVIDER_ORDER = ("zhipu", "gemini", "openai")
+AI_TRANS_PROVIDER_ORDER = ("volc", "zhipu", "deepseek", "gemini", "openai")
 
 # 截图底部工具栏工具快捷键配置表：(设置键, 工具/动作ID, 类型['tool'|'action'], 名称, 说明)
 TOOLBAR_TOOL_HOTKEY_SPECS = [
@@ -230,7 +314,7 @@ TOOLBAR_TOOL_HOTKEY_SPECS = [
 
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_APPROVED_PATH = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
-AUTOSTART_VALUE_NAME = "MuriokiCapture"
+AUTOSTART_VALUE_NAME = "Capture"
 
 _HOTKEY_KEY_NAME_MAP = {
     Qt.Key_Space: "Space",
@@ -470,7 +554,13 @@ def sync_autostart_path_if_enabled():
         pass
 
 
-_SECRET_SETTINGS_KEYS = ("zhipu_api_key", "volc_api_key")
+_SECRET_SETTINGS_KEYS = (
+    "zhipu_api_key",
+    "volc_api_key",
+    "deepseek_api_key",
+    "gemini_api_key",
+    "openai_api_key",
+)
 _DPAPI_PREFIX = "dpapi:"
 
 
@@ -552,10 +642,22 @@ def load_settings():
         "ocr_enable_sea_langs": False,
         "ocr_target_lang": "",
         "translation_display_mode": "dialog",
+        "ai_ocr_provider": "zhipu",
+        "ai_trans_provider": "volc",
         "zhipu_api_key": "",
         "glm_ocr_model": DEFAULT_ZHIPU_OCR_MODEL,
+        "zhipu_trans_model": "glm-4-flash",
         "volc_api_key": "",
         "volc_model": DEFAULT_VOLC_TRANS_MODEL,
+        "deepseek_api_key": "",
+        "deepseek_model": "deepseek-chat",
+        "gemini_api_key": "",
+        "gemini_ocr_model": "gemini-2.5-flash",
+        "gemini_trans_model": "gemini-2.5-flash",
+        "openai_api_key": "",
+        "openai_ocr_model": "gpt-4o-mini",
+        "openai_trans_model": "gpt-4o-mini",
+        "ai_custom_base_urls": {},
         "hotkey_snip": "F1",
         "hotkey_ocr": "F2",
         "hotkey_pin": "F3",
@@ -617,19 +719,28 @@ def save_settings(settings_dict):
     except Exception as e:
         logging.warning("保存设置文件失败: %s", e)
 
-def get_zhipu_api_key():
-    """获取智谱 AI (GLM-OCR) API 密钥"""
-    key = load_settings().get("zhipu_api_key", "").strip()
+def get_ai_provider_api_key(provider_id, settings=None):
+    """获取指定 AI 服务商的 API 密钥（优先配置项，其次环境变量）。"""
+    spec = AI_PROVIDER_SPECS.get(provider_id)
+    if not spec:
+        return ""
+    cfg = settings if settings is not None else load_settings()
+    key = str(cfg.get(spec["key_setting"], "") or "").strip()
     if key:
         return key
-    return os.environ.get("ZHIPU_API_KEY", "").strip()
+    for env_name in spec.get("env_keys", ()):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            return val
+    return ""
+
+def get_zhipu_api_key():
+    """获取智谱 AI API 密钥"""
+    return get_ai_provider_api_key("zhipu")
 
 def get_volc_api_key():
     """获取火山方舟 (Ark) API 密钥"""
-    key = load_settings().get("volc_api_key", "").strip()
-    if key:
-        return key
-    return os.environ.get("ARK_API_KEY", os.environ.get("VOLC_API_KEY", "")).strip()
+    return get_ai_provider_api_key("volc")
 RECORD_QUALITY_PRESETS = {
     'p60': {'scale': 1.0, 'fps': 60, 'name': '原画 60FPS (100%)'},
     'p30': {'scale': 1.0, 'fps': 30, 'name': '原画 30FPS (100%)'},
@@ -825,7 +936,7 @@ _kernel32.WaitForSingleObject.restype = wintypes.DWORD
 _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 _kernel32.CloseHandle.restype = wintypes.BOOL
 
-SINGLE_INSTANCE_SNIP_EVENT = "Local\\MuriokiCapture_TriggerSnip_Event"
+SINGLE_INSTANCE_SNIP_EVENT = "Local\\Capture_TriggerSnip_Event"
 
 
 def _phys_rect_to_logical_qrect(phys_left, phys_top, phys_w, phys_h):
@@ -2769,25 +2880,60 @@ def _clean_ai_output(choice_dict):
             return lines[-1]
     return ""
 
-def _call_volc_ark_chat(messages, timeout=25, max_tokens=2048, is_cancelled_fn=None):
-    """共享火山引擎方舟豆包大模型调用（支持自动关闭思考与不支持该参数时的降级重试）。"""
+def _resolve_chat_endpoint(provider_id, custom_url="", for_ocr_layout=False):
+    """解析 AI 接口地址：留空走官方默认，若填自定义 Base URL 则自动补全 /chat/completions。"""
+    spec = AI_PROVIDER_SPECS[provider_id]
+    default_url = spec.get("ocr_layout_url") if for_ocr_layout else spec["api_url"]
+    url = str(custom_url or "").strip()
+    if not url:
+        return default_url
+    low = url.lower().rstrip("/")
+    if for_ocr_layout:
+        return url.rstrip("/") if low.endswith("/layout_parsing") else url.rstrip("/") + "/layout_parsing"
+    if low.endswith("/chat/completions") or low.endswith("/completions"):
+        return url.rstrip("/")
+    return url.rstrip("/") + "/chat/completions"
+
+
+def _call_ai_chat(messages, provider_id=None, model=None, timeout=25, max_tokens=2048,
+                  temperature=0.2, is_cancelled_fn=None):
+    """统一 OpenAI 兼容多服务商大模型调用（支持火山方舟 / 智谱 GLM / DeepSeek / Gemini / OpenAI）。"""
     if is_cancelled_fn and is_cancelled_fn():
         return ""
-    api_key = get_volc_api_key()
+    settings = load_settings()
+    pid = str(provider_id or settings.get("ai_trans_provider") or "volc").strip()
+    if pid not in AI_PROVIDER_SPECS:
+        pid = "volc"
+    spec = AI_PROVIDER_SPECS[pid]
+    provider_name = spec["name"]
+
+    api_key = get_ai_provider_api_key(pid, settings)
     if not api_key:
-        raise RuntimeError("未检测到火山方舟 API 密钥，请在系统设置中配置 翻译 Token (ARK_API_KEY)。")
+        raise RuntimeError(f"未检测到 {provider_name} API 密钥，请在系统设置 → AI 大模型服务中配置。")
 
-    model_ep = load_settings().get("volc_model", "").strip() or DEFAULT_VOLC_TRANS_MODEL
+    if model is not None:
+        model_name = str(model).strip()
+    else:
+        model_name = str(settings.get(spec["trans_model_setting"], "") or "").strip() or spec["default_trans_model"]
+    if not model_name:
+        raise RuntimeError(f"请先在系统设置中填写 {provider_name} 的模型名称或推理接入点 ID。")
+
+    custom_urls = settings.get("ai_custom_base_urls") or {}
+    endpoint = _resolve_chat_endpoint(pid, custom_urls.get(pid, ""))
+
     base_payload = {
-        "model": model_ep,
+        "model": model_name,
         "messages": messages,
-        "temperature": 0.2,
+        "temperature": temperature,
         "max_tokens": max_tokens,
-        "thinking": {"type": "disabled"},
     }
-    auth_header = api_key if api_key.startswith("Bearer ") else f"Bearer {api_key}"
+    if spec.get("supports_thinking_disable"):
+        base_payload["thinking"] = {"type": "disabled"}
 
-    for try_mode in ("no_thinking", "fallback_standard"):
+    auth_header = api_key if api_key.startswith("Bearer ") else f"Bearer {api_key}"
+    try_modes = ("with_thinking", "fallback_standard") if spec.get("supports_thinking_disable") else ("standard",)
+
+    for try_mode in try_modes:
         if is_cancelled_fn and is_cancelled_fn():
             return ""
         payload_dict = dict(base_payload)
@@ -2795,9 +2941,13 @@ def _call_volc_ark_chat(messages, timeout=25, max_tokens=2048, is_cancelled_fn=N
             payload_dict.pop("thinking", None)
 
         req = urllib.request.Request(
-            VOLC_ARK_API_URL,
+            endpoint,
             data=json.dumps(payload_dict).encode('utf-8'),
-            headers={"Content-Type": "application/json", "Authorization": auth_header},
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": auth_header,
+                "User-Agent": f"Capture/{APP_VERSION}",
+            },
             method="POST",
         )
         try:
@@ -2807,27 +2957,31 @@ def _call_volc_ark_chat(messages, timeout=25, max_tokens=2048, is_cancelled_fn=N
                 return _clean_ai_output(choice)
         except urllib.error.HTTPError as e:
             body = e.read().decode('utf-8', errors='replace') if e.fp else ''
-            logging.warning("火山方舟翻译请求失败 (HTTP %s): %s", e.code, body[:180])
-            if e.code == 401:
-                raise RuntimeError("火山方舟 API 密钥无效或未授权 (HTTP 401)，请在系统设置中检查您的翻译 Token。")
-            if e.code == 400 and try_mode == "no_thinking" and "thinking" in body.lower():
+            logging.warning("%s 请求失败 (HTTP %s): %s", provider_name, e.code, body[:180])
+            if e.code in (401, 403):
+                raise RuntimeError(f"{provider_name} API 密钥无效或无权限 (HTTP {e.code})，请在系统设置中检查密钥配置。")
+            if e.code == 400 and try_mode == "with_thinking" and "thinking" in body.lower():
                 continue
             api_msg = ""
             try:
                 err_json = json.loads(body)
-                api_msg = err_json.get("error", {}).get("message") or err_json.get("message") or ""
+                if isinstance(err_json, dict):
+                    err_obj = err_json.get("error")
+                    if isinstance(err_obj, dict):
+                        api_msg = err_obj.get("message") or ""
+                    api_msg = api_msg or err_json.get("message") or err_json.get("msg") or ""
             except Exception:
                 api_msg = ""
-            raise RuntimeError(f"火山方舟翻译失败: {api_msg}" if api_msg else f"火山方舟翻译失败 (HTTP {e.code})。")
+            raise RuntimeError(f"{provider_name} 请求失败: {api_msg}" if api_msg else f"{provider_name} 请求失败 (HTTP {e.code})。")
         except Exception as e:
-            logging.warning("火山方舟翻译调用异常: %s", e)
-            raise RuntimeError(f"火山方舟翻译请求失败: {e}")
+            logging.warning("%s 调用异常: %s", provider_name, e)
+            raise RuntimeError(f"{provider_name} 请求失败: {e}")
 
     return ""
 
 
 def ai_translate_single_chunk(text, target_lang, source_lang='auto', timeout=25, is_cancelled_fn=None):
-    """使用火山引擎方舟豆包大模型进行极速高质量文本翻译（关闭思考以实现极低延迟与高吞吐）"""
+    """使用所选 AI 大模型进行高质量文本翻译"""
     if not text or not text.strip():
         return "", source_lang
     text = text.strip()
@@ -2848,7 +3002,7 @@ def ai_translate_single_chunk(text, target_lang, source_lang='auto', timeout=25,
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": text},
     ]
-    result = _call_volc_ark_chat(messages, timeout=timeout, max_tokens=2048, is_cancelled_fn=is_cancelled_fn)
+    result = _call_ai_chat(messages, timeout=timeout, max_tokens=2048, is_cancelled_fn=is_cancelled_fn)
     detected_src = source_lang if source_lang != 'auto' else 'auto'
     return result, detected_src
 
@@ -2870,7 +3024,7 @@ def ai_translate_batch(texts, target_lang, timeout=30, is_cancelled_fn=None):
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_content},
     ]
-    raw = _call_volc_ark_chat(messages, timeout=timeout, max_tokens=4096, is_cancelled_fn=is_cancelled_fn)
+    raw = _call_ai_chat(messages, timeout=timeout, max_tokens=4096, is_cancelled_fn=is_cancelled_fn)
     cleaned = (raw or "").strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
@@ -3588,14 +3742,49 @@ def _image_to_data_uri(image: QImage, max_side=2400, png_byte_limit=1_600_000):
 
 
 def ai_ocr_recognize(image: QImage, timeout=30):
-    """使用智谱 AI GLM-OCR 专业多模态/文档识别模型解析文字"""
-    api_key = get_zhipu_api_key()
-    if not api_key:
-        raise RuntimeError("未检测到智谱 API 密钥，请在系统设置中配置 识图 Token (bigmodel.cn)。")
-
+    """使用所选 AI 多模态大模型（智谱 GLM-OCR/视觉、Gemini、OpenAI）解析图像文字"""
+    settings = load_settings()
+    pid = str(settings.get("ai_ocr_provider") or "zhipu").strip()
+    if pid not in AI_OCR_PROVIDER_ORDER:
+        pid = "zhipu"
+    spec = AI_PROVIDER_SPECS[pid]
+    model_name = str(settings.get(spec["ocr_model_setting"], "") or "").strip() or spec["default_ocr_model"]
     data_uri = _image_to_data_uri(image)
-    model_name = load_settings().get("glm_ocr_model", "").strip() or DEFAULT_ZHIPU_OCR_MODEL
+    custom_urls = settings.get("ai_custom_base_urls") or {}
+    custom_url = str(custom_urls.get(pid, "") or "").strip()
 
+    # 智谱专用版面识别模型 glm-ocr 走 layout_parsing 接口；其他视觉模型与 Gemini/OpenAI 走统一 chat/completions 多模态接口
+    if pid != "zhipu" or model_name.lower() != "glm-ocr" or (custom_url and not custom_url.rstrip("/").lower().endswith("/layout_parsing")):
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "Extract and transcribe all visible text in this image accurately, "
+                            "preserving line breaks, formulas, code blocks, and table structure where appropriate. "
+                            "Output ONLY the recognized text without explanations or markdown wrappers unless needed for formulas/code."
+                        ),
+                    },
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                ],
+            }
+        ]
+        return _call_ai_chat(
+            messages,
+            provider_id=pid,
+            model=model_name,
+            timeout=timeout,
+            max_tokens=4096,
+            temperature=0.1,
+        )
+
+    api_key = get_ai_provider_api_key("zhipu", settings)
+    if not api_key:
+        raise RuntimeError("未检测到智谱 API 密钥，请在系统设置 → AI 大模型服务中配置。")
+
+    endpoint = _resolve_chat_endpoint("zhipu", custom_url, for_ocr_layout=True)
     payload = json.dumps({
         "model": model_name,
         "file": data_uri
@@ -3603,11 +3792,12 @@ def ai_ocr_recognize(image: QImage, timeout=30):
 
     auth_header = api_key if api_key.startswith("Bearer ") else f"Bearer {api_key}"
     req = urllib.request.Request(
-        ZHIPU_OCR_API_URL,
+        endpoint,
         data=payload,
         headers={
             "Content-Type": "application/json",
             "Authorization": auth_header,
+            "User-Agent": f"Capture/{APP_VERSION}",
         },
         method="POST"
     )
@@ -3645,8 +3835,8 @@ def ai_ocr_recognize(image: QImage, timeout=30):
     except urllib.error.HTTPError as e:
         body = e.read().decode('utf-8', errors='replace') if e.fp else ''
         logging.warning("智谱 GLM-OCR 请求失败 (HTTP %s): %s", e.code, body[:180])
-        if e.code == 401:
-            raise RuntimeError("智谱 API 密钥无效或未授权 (HTTP 401)，请在系统设置中检查您的识图 Token。")
+        if e.code in (401, 403):
+            raise RuntimeError("智谱 API 密钥无效或未授权，请在系统设置中检查您的识图 Token。")
         api_msg = ""
         try:
             err_json = json.loads(body)
@@ -15269,7 +15459,22 @@ def _parse_latest_json(data):
     if not version:
         return None
     asset = data.get("asset") or {}
-    asset_url = data.get("asset_url") or asset.get("url") or data.get("url") or ""
+    zip_asset = data.get("zip") or {}
+    zip_url = data.get("zip_url") or zip_asset.get("url") or ""
+    exe_url = data.get("asset_url") or asset.get("url") or data.get("url") or ""
+
+    if _is_onedir_frozen() and zip_url:
+        asset_url = zip_url
+        asset_name = data.get("zip_name") or zip_asset.get("name") or f"Capture-v{version}-Windows.zip"
+        size = data.get("zip_size") or zip_asset.get("size") or 0
+        sha256 = data.get("zip_sha256") or zip_asset.get("sha256") or ""
+    else:
+        asset_url = exe_url or zip_url
+        default_name = f"Capture-v{version}-Windows.zip" if str(asset_url).lower().split("?")[0].endswith(".zip") else "Capture.exe"
+        asset_name = asset.get("name") or data.get("asset_name") or default_name
+        size = data.get("size") or asset.get("size") or 0
+        sha256 = data.get("sha256") or asset.get("sha256") or ""
+
     if not asset_url:
         return None
     return UpdateInfo(
@@ -15277,9 +15482,9 @@ def _parse_latest_json(data):
         data.get("tag") or f"v{version}",
         data.get("notes") or data.get("body") or "",
         asset_url,
-        asset.get("name") or data.get("asset_name") or "Capture.exe",
-        data.get("size") or asset.get("size") or 0,
-        data.get("sha256") or asset.get("sha256") or "",
+        asset_name,
+        size,
+        sha256,
         data.get("page_url") or data.get("html_url") or "",
         data.get("published_at") or "",
     )
@@ -15293,11 +15498,15 @@ def _parse_release_json(data):
     if not version:
         return None
     assets = data.get("assets") or []
-    asset = None
+    exe_asset = None
+    zip_asset = None
     for item in assets:
-        if str(item.get("name", "")).lower() == "capture.exe":
-            asset = item
-            break
+        name_l = str(item.get("name", "")).lower()
+        if name_l == "capture.exe" and exe_asset is None:
+            exe_asset = item
+        elif name_l.endswith(".zip") and "capture" in name_l and zip_asset is None:
+            zip_asset = item
+    asset = (zip_asset or exe_asset) if _is_onedir_frozen() else (exe_asset or zip_asset)
     if asset is None:
         return None
     return UpdateInfo(
@@ -15373,7 +15582,9 @@ class UpdateDownloadWorker(QThread):
         part_path = ""
         try:
             os.makedirs(UPDATE_DIR, exist_ok=True)
-            filename = f"Capture-{self.info.version}.exe"
+            hint = str(self.info.asset_name or self.info.asset_url or "").lower().split("?")[0]
+            ext = ".zip" if hint.endswith(".zip") else ".exe"
+            filename = f"Capture-{self.info.version}{ext}"
             final_path = os.path.join(UPDATE_DIR, filename)
             part_path = final_path + ".part"
             if os.path.exists(part_path):
@@ -15678,7 +15889,7 @@ def launch_updater_process(new_exe, info):
     if not updater:
         raise RuntimeError("未找到内置更新器 Updater.exe，请到发布页手动下载")
     os.makedirs(UPDATE_DIR, exist_ok=True)
-    temp_updater = os.path.join(tempfile.gettempdir(), f"MuriokiCaptureUpdater-{int(time.time())}.exe")
+    temp_updater = os.path.join(tempfile.gettempdir(), f"CaptureUpdater-{int(time.time())}.exe")
     shutil.copy2(updater, temp_updater)
     cmd = [
         temp_updater,
@@ -15694,6 +15905,75 @@ def launch_updater_process(new_exe, info):
     return temp_updater
 
 
+def _safe_remove_path(path):
+    """Best-effort delete a file or directory without raising."""
+    if not path or not os.path.lexists(path):
+        return False
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path, ignore_errors=False)
+        else:
+            os.remove(path)
+        return True
+    except OSError:
+        return False
+
+
+def cleanup_update_leftovers():
+    """清理自动更新后遗留的旧版备份、已安装安装包与临时更新器副本。"""
+    removed = []
+    now = time.time()
+    current_ver = parse_version_tuple(APP_VERSION)
+
+    # 1. 安装目录内的更新备份与临时目录（单文件 .old / 目录版 _update_backup_old）
+    if _is_dir_writable(BASE_DIR):
+        for name in ("Capture.exe.old", "Capture.exe.new", "_internal.old", "_update_backup_old", "_update_staging"):
+            p = os.path.join(BASE_DIR, name)
+            if _safe_remove_path(p):
+                removed.append(p)
+
+    # 2. 更新下载目录中版本 <= 当前版本的已安装安装包，以及超时的 .part / 临时解包目录
+    if os.path.isdir(UPDATE_DIR):
+        try:
+            for name in os.listdir(UPDATE_DIR):
+                p = os.path.join(UPDATE_DIR, name)
+                m = re.match(r"^Capture-(.+?)\.(exe|zip)$", name, re.IGNORECASE)
+                if m:
+                    if parse_version_tuple(m.group(1)) <= current_ver:
+                        if _safe_remove_path(p):
+                            removed.append(p)
+                elif name.endswith(".part"):
+                    try:
+                        if now - os.path.getmtime(p) > 3600 and _safe_remove_path(p):
+                            removed.append(p)
+                    except OSError:
+                        pass
+                elif name.startswith("_staging") and os.path.isdir(p):
+                    if _safe_remove_path(p):
+                        removed.append(p)
+        except OSError:
+            pass
+
+    # 3. 系统临时目录中的历史更新器副本（CaptureUpdater-*.exe）
+    tmp_dir = tempfile.gettempdir()
+    if os.path.isdir(tmp_dir):
+        try:
+            for name in os.listdir(tmp_dir):
+                if name.startswith("CaptureUpdater-") and name.lower().endswith(".exe"):
+                    p = os.path.join(tmp_dir, name)
+                    try:
+                        if now - os.path.getmtime(p) > 30 and _safe_remove_path(p):
+                            removed.append(p)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    if removed:
+        logging.info("已自动清理 %d 项更新残留文件", len(removed))
+    return removed
+
+
 # (Codex shared icons & widgets are defined earlier above PinToast)
 
 
@@ -15702,6 +15982,13 @@ class SettingsDialog(QDialog):
     def __init__(self, parent=None, hotkey_mgr=None):
         super().__init__(parent)
         self.hotkey_mgr = hotkey_mgr
+        self._ai_keys_buf = {}
+        self._ai_ocr_models_buf = {}
+        self._ai_trans_models_buf = {}
+        self._ai_urls_buf = {}
+        self._cur_ocr_provider = "zhipu"
+        self._cur_trans_provider = "volc"
+        self._syncing_ai_fields = False
         self.setWindowTitle("系统设置 - Capture")
         self.resize(790, 560)
         self.setMinimumSize(680, 440)
@@ -15968,7 +16255,7 @@ class SettingsDialog(QDialog):
         self._nav_specs = [
             ("shortcuts", "快捷键", "快捷键", "点击右侧按键槽后直接按下按键或组合键完成录制，按 Delete 或 × 清除", True),
             ("general", "通用与保存", "通用与保存", "管理开机启动、默认存储路径、导出格式与工作区交互偏好", False),
-            ("ai", "AI 与翻译", "AI 与翻译", "配置智谱 GLM-OCR 多模态识别与火山方舟豆包大模型翻译", False),
+            ("ai", "AI 与翻译", "AI 与翻译", "配置智谱 GLM、火山方舟、DeepSeek、Gemini、OpenAI 识图与翻译服务", False),
             ("update", "软件更新", "软件更新", "查看版本信息、自动检测策略与 GitHub 官方发行页", False),
         ]
         self._nav_group = QButtonGroup(self)
@@ -16182,30 +16469,61 @@ class SettingsDialog(QDialog):
     def _build_ai_page(self):
         p2_scroll, p2_lay = self._make_scroll_page()
 
-        self._add_section_label(p2_lay, "智谱 GLM-OCR 文字识别")
+        self._add_section_label(p2_lay, "AI 多模态文字识别 (OCR)")
         card_ocr = CodexCard()
         self.cb_ai_ocr = CodexSwitch()
-        card_ocr.add_row("启用 AI 多模态识图", "开启后优先使用智谱大模型识别复杂排版、公式与代码片段", self.cb_ai_ocr)
+        card_ocr.add_row("启用 AI 多模态识图", "开启后优先使用所选视觉大模型识别复杂排版、公式与代码片段", self.cb_ai_ocr)
         self.cb_ocr_sea_langs = CodexSwitch()
         card_ocr.add_row("启用东南亚语言扩展 (泰语/菲律宾语)", "默认仅使用中英引擎防误识；需离线识别泰文或菲律宾文时再开启", self.cb_ocr_sea_langs)
-        key_ocr_wrap, self.input_zhipu_key = self._make_secret_key_input("输入智谱 API Key (bigmodel.cn)")
-        card_ocr.add_row("智谱 API Key", "用于鉴权访问 GLM-OCR 接口（本地 DPAPI 加密保存）", key_ocr_wrap)
+
+        self.combo_ocr_provider = CodexComboBox()
+        self.combo_ocr_provider.setFixedWidth(220)
+        for pid in AI_OCR_PROVIDER_ORDER:
+            self.combo_ocr_provider.addItem(AI_PROVIDER_SPECS[pid]["name"], pid)
+        self.combo_ocr_provider.currentIndexChanged.connect(self._on_ocr_provider_changed)
+        card_ocr.add_row("识图服务商", "支持智谱 GLM（含 GLM-OCR）、Google Gemini、OpenAI 及兼容接口", self.combo_ocr_provider)
+
+        key_ocr_wrap, self.input_ocr_key = self._make_secret_key_input("输入对应服务商的 API Key")
+        self.input_ocr_key.textChanged.connect(lambda txt: self._sync_shared_provider_field("key", "ocr", txt))
+        card_ocr.add_row("识图 API Key", "用于鉴权访问所选服务商接口（本地 DPAPI 加密保存）", key_ocr_wrap)
+
         self.input_ocr_model = QLineEdit()
         self.input_ocr_model.setFixedWidth(240)
-        self.input_ocr_model.setPlaceholderText("默认 glm-ocr")
-        card_ocr.add_row("识图模型名称", "填写模型标识，留空则默认使用 glm-ocr", self.input_ocr_model)
+        card_ocr.add_row("识图模型名称", "填写对应服务商的视觉模型标识，留空使用默认模型", self.input_ocr_model)
+
+        self.input_ocr_url = QLineEdit()
+        self.input_ocr_url.setFixedWidth(240)
+        self.input_ocr_url.setPlaceholderText("留空使用官方默认地址")
+        self.input_ocr_url.textChanged.connect(lambda txt: self._sync_shared_provider_field("url", "ocr", txt))
+        card_ocr.add_row("自定义接口地址 (可选)", "用于中转代理或兼容接口（填 Base URL 或完整端点）", self.input_ocr_url)
         p2_lay.addWidget(card_ocr)
 
-        self._add_section_label(p2_lay, "火山方舟豆包大模型翻译")
+        self._add_section_label(p2_lay, "AI 大模型智能翻译")
         card_trans = CodexCard()
         self.cb_ai_trans = CodexSwitch()
-        card_trans.add_row("启用 AI 智能翻译", "利用豆包大模型结合语境精准翻译截屏文字与图片文本", self.cb_ai_trans)
-        key_trans_wrap, self.input_volc_key = self._make_secret_key_input("输入火山方舟 ARK_API_KEY")
-        card_trans.add_row("火山方舟 API Key", "ARK_API_KEY 密钥凭证（本地 DPAPI 加密保存）", key_trans_wrap)
-        self.input_volc_model = QLineEdit()
-        self.input_volc_model.setFixedWidth(240)
-        self.input_volc_model.setPlaceholderText("例如 ep-20260629102203-cfllm")
-        card_trans.add_row("推理接入点 ID", "火山引擎方舟控制台创建的应用 Endpoint ID", self.input_volc_model)
+        card_trans.add_row("启用 AI 智能翻译", "利用所选大模型结合上下文语境精准翻译截屏与图片文本", self.cb_ai_trans)
+
+        self.combo_trans_provider = CodexComboBox()
+        self.combo_trans_provider.setFixedWidth(220)
+        for pid in AI_TRANS_PROVIDER_ORDER:
+            self.combo_trans_provider.addItem(AI_PROVIDER_SPECS[pid]["name"], pid)
+        self.combo_trans_provider.currentIndexChanged.connect(self._on_trans_provider_changed)
+        card_trans.add_row("翻译服务商", "支持火山方舟、智谱 GLM、DeepSeek、Google Gemini、OpenAI", self.combo_trans_provider)
+
+        key_trans_wrap, self.input_trans_key = self._make_secret_key_input("输入对应服务商的 API Key")
+        self.input_trans_key.textChanged.connect(lambda txt: self._sync_shared_provider_field("key", "trans", txt))
+        card_trans.add_row("翻译 API Key", "所选服务商的 API 密钥凭证（本地 DPAPI 加密保存）", key_trans_wrap)
+
+        self.input_trans_model = QLineEdit()
+        self.input_trans_model.setFixedWidth(240)
+        card_trans.add_row("模型 / 接入点 ID", "火山方舟请填写个人 Endpoint ID（ep-...）；其他服务商填模型名", self.input_trans_model)
+
+        self.input_trans_url = QLineEdit()
+        self.input_trans_url.setFixedWidth(240)
+        self.input_trans_url.setPlaceholderText("留空使用官方默认地址")
+        self.input_trans_url.textChanged.connect(lambda txt: self._sync_shared_provider_field("url", "trans", txt))
+        card_trans.add_row("自定义接口地址 (可选)", "用于中转代理或 OpenAI 兼容端点（留空走官方地址）", self.input_trans_url)
+
         self.combo_trans_display = CodexComboBox()
         self.combo_trans_display.setFixedWidth(220)
         self.combo_trans_display.addItem("双栏对照（原图 / 译文）", "dialog")
@@ -16214,6 +16532,76 @@ class SettingsDialog(QDialog):
         p2_lay.addWidget(card_trans)
         p2_lay.addStretch(1)
         return p2_scroll
+
+    def _sync_shared_provider_field(self, field_kind, source_role, text):
+        if self._syncing_ai_fields:
+            return
+        src_pid = self._cur_ocr_provider if source_role == "ocr" else self._cur_trans_provider
+        dst_pid = self._cur_trans_provider if source_role == "ocr" else self._cur_ocr_provider
+        buf = self._ai_keys_buf if field_kind == "key" else self._ai_urls_buf
+        buf[src_pid] = text.strip()
+        if src_pid == dst_pid:
+            self._syncing_ai_fields = True
+            try:
+                target_edit = (self.input_trans_key if source_role == "ocr" else self.input_ocr_key) if field_kind == "key" else (self.input_trans_url if source_role == "ocr" else self.input_ocr_url)
+                if target_edit.text() != text:
+                    target_edit.setText(text)
+            finally:
+                self._syncing_ai_fields = False
+
+    def _flush_ocr_provider_inputs(self, pid):
+        if not pid or pid not in AI_PROVIDER_SPECS:
+            return
+        self._ai_keys_buf[pid] = self.input_ocr_key.text().strip()
+        self._ai_ocr_models_buf[pid] = self.input_ocr_model.text().strip()
+        self._ai_urls_buf[pid] = self.input_ocr_url.text().strip()
+
+    def _apply_ocr_provider_inputs(self, pid):
+        spec = AI_PROVIDER_SPECS.get(pid) or AI_PROVIDER_SPECS["zhipu"]
+        self._syncing_ai_fields = True
+        try:
+            self.input_ocr_key.setPlaceholderText(spec["key_placeholder"])
+            self.input_ocr_key.setText(self._ai_keys_buf.get(pid, ""))
+            self.input_ocr_model.setPlaceholderText(spec.get("ocr_model_placeholder", ""))
+            self.input_ocr_model.setText(self._ai_ocr_models_buf.get(pid, spec.get("default_ocr_model", "")))
+            self.input_ocr_url.setText(self._ai_urls_buf.get(pid, ""))
+        finally:
+            self._syncing_ai_fields = False
+
+    def _flush_trans_provider_inputs(self, pid):
+        if not pid or pid not in AI_PROVIDER_SPECS:
+            return
+        self._ai_keys_buf[pid] = self.input_trans_key.text().strip()
+        self._ai_trans_models_buf[pid] = self.input_trans_model.text().strip()
+        self._ai_urls_buf[pid] = self.input_trans_url.text().strip()
+
+    def _apply_trans_provider_inputs(self, pid):
+        spec = AI_PROVIDER_SPECS.get(pid) or AI_PROVIDER_SPECS["volc"]
+        self._syncing_ai_fields = True
+        try:
+            self.input_trans_key.setPlaceholderText(spec["key_placeholder"])
+            self.input_trans_key.setText(self._ai_keys_buf.get(pid, ""))
+            self.input_trans_model.setPlaceholderText(spec.get("trans_model_placeholder", ""))
+            self.input_trans_model.setText(self._ai_trans_models_buf.get(pid, spec.get("default_trans_model", "")))
+            self.input_trans_url.setText(self._ai_urls_buf.get(pid, ""))
+        finally:
+            self._syncing_ai_fields = False
+
+    def _on_ocr_provider_changed(self):
+        new_pid = self.combo_ocr_provider.currentData()
+        if not new_pid or new_pid == self._cur_ocr_provider:
+            return
+        self._flush_ocr_provider_inputs(self._cur_ocr_provider)
+        self._cur_ocr_provider = new_pid
+        self._apply_ocr_provider_inputs(new_pid)
+
+    def _on_trans_provider_changed(self):
+        new_pid = self.combo_trans_provider.currentData()
+        if not new_pid or new_pid == self._cur_trans_provider:
+            return
+        self._flush_trans_provider_inputs(self._cur_trans_provider)
+        self._cur_trans_provider = new_pid
+        self._apply_trans_provider_inputs(new_pid)
 
     def _build_update_page(self):
         p3_scroll, p3_lay = self._make_scroll_page()
@@ -16234,7 +16622,7 @@ class SettingsDialog(QDialog):
                 color: #0D0D0D;
             }}
         """)
-        card_up.add_row("当前运行版本", "Murioki Capture 桌面版核心程序", ver_pill)
+        card_up.add_row("当前运行版本", "Capture 桌面版核心程序", ver_pill)
 
         self.cb_auto_update = CodexSwitch()
         card_up.add_row("启动时自动检查更新", "后台静默检索 GitHub Releases（每 24 小时最多检查一次）", self.cb_auto_update)
@@ -16389,13 +16777,40 @@ class SettingsDialog(QDialog):
         self.slider_quality.setValue(qual)
         self.lbl_qual_val.setText(f"{qual}%")
 
-        self.input_zhipu_key.setText(s.get("zhipu_api_key", ""))
-        self.input_ocr_model.setText(s.get("glm_ocr_model", DEFAULT_ZHIPU_OCR_MODEL))
+        custom_urls = s.get("ai_custom_base_urls") or {}
+        if not isinstance(custom_urls, dict):
+            custom_urls = {}
+        self._ai_keys_buf = {}
+        self._ai_ocr_models_buf = {}
+        self._ai_trans_models_buf = {}
+        self._ai_urls_buf = {}
+        for pid, spec in AI_PROVIDER_SPECS.items():
+            self._ai_keys_buf[pid] = str(s.get(spec["key_setting"], "") or "").strip()
+            self._ai_urls_buf[pid] = str(custom_urls.get(pid, "") or "").strip()
+            if spec.get("ocr_model_setting"):
+                self._ai_ocr_models_buf[pid] = str(s.get(spec["ocr_model_setting"], spec.get("default_ocr_model", "")) or "").strip()
+            if spec.get("trans_model_setting"):
+                self._ai_trans_models_buf[pid] = str(s.get(spec["trans_model_setting"], spec.get("default_trans_model", "")) or "").strip()
+
+        ocr_pid = str(s.get("ai_ocr_provider") or "zhipu").strip()
+        if ocr_pid not in AI_OCR_PROVIDER_ORDER:
+            ocr_pid = "zhipu"
+        self._cur_ocr_provider = ocr_pid
+        idx_ocr_p = self.combo_ocr_provider.findData(ocr_pid)
+        if idx_ocr_p >= 0:
+            self.combo_ocr_provider.setCurrentIndex(idx_ocr_p)
+        self._apply_ocr_provider_inputs(ocr_pid)
         self.cb_ai_ocr.setChecked(bool(s.get("use_ai_ocr", False)))
         self.cb_ocr_sea_langs.setChecked(bool(s.get("ocr_enable_sea_langs", False)))
 
-        self.input_volc_key.setText(s.get("volc_api_key", ""))
-        self.input_volc_model.setText(s.get("volc_model", DEFAULT_VOLC_TRANS_MODEL))
+        trans_pid = str(s.get("ai_trans_provider") or "volc").strip()
+        if trans_pid not in AI_TRANS_PROVIDER_ORDER:
+            trans_pid = "volc"
+        self._cur_trans_provider = trans_pid
+        idx_trans_p = self.combo_trans_provider.findData(trans_pid)
+        if idx_trans_p >= 0:
+            self.combo_trans_provider.setCurrentIndex(idx_trans_p)
+        self._apply_trans_provider_inputs(trans_pid)
         self.cb_ai_trans.setChecked(bool(s.get("use_ai_translation", False)))
 
         display_mode = str(s.get("translation_display_mode", "dialog") or "dialog")
@@ -16503,6 +16918,10 @@ class SettingsDialog(QDialog):
                 actual_autostart = is_autostart_enabled()
                 self.cb_auto_start.setChecked(actual_autostart)
 
+        self._flush_ocr_provider_inputs(self._cur_ocr_provider)
+        self._flush_trans_provider_inputs(self._cur_trans_provider)
+
+        clean_urls = {pid: url for pid, url in self._ai_urls_buf.items() if url}
         new_settings = {
             "default_save_dir": self.input_save_dir.text().strip(),
             "auto_save_enabled": self.cb_auto_save.isChecked(),
@@ -16512,16 +16931,22 @@ class SettingsDialog(QDialog):
             "pin_border_enabled": self.cb_pin_border.isChecked(),
             "save_format": fmt_str,
             "save_quality": self.slider_quality.value(),
-            "zhipu_api_key": self.input_zhipu_key.text().strip(),
-            "glm_ocr_model": self.input_ocr_model.text().strip() or DEFAULT_ZHIPU_OCR_MODEL,
-            "volc_api_key": self.input_volc_key.text().strip(),
-            "volc_model": self.input_volc_model.text().strip() or DEFAULT_VOLC_TRANS_MODEL,
+            "ai_ocr_provider": self._cur_ocr_provider,
+            "ai_trans_provider": self._cur_trans_provider,
+            "ai_custom_base_urls": clean_urls,
             "use_ai_translation": self.cb_ai_trans.isChecked(),
             "use_ai_ocr": self.cb_ai_ocr.isChecked(),
             "ocr_enable_sea_langs": self.cb_ocr_sea_langs.isChecked(),
             "translation_display_mode": self.combo_trans_display.currentData(),
             "auto_check_update": self.cb_auto_update.isChecked(),
         }
+        for pid, spec in AI_PROVIDER_SPECS.items():
+            new_settings[spec["key_setting"]] = self._ai_keys_buf.get(pid, "").strip()
+            if spec.get("ocr_model_setting"):
+                new_settings[spec["ocr_model_setting"]] = self._ai_ocr_models_buf.get(pid, "").strip() or spec.get("default_ocr_model", "")
+            if spec.get("trans_model_setting"):
+                val = self._ai_trans_models_buf.get(pid, "").strip()
+                new_settings[spec["trans_model_setting"]] = val or spec.get("default_trans_model", "")
         for k, _label, val in global_entries:
             new_settings[k] = val
         for k, val in toolbar_entries:
@@ -18183,6 +18608,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
 
         self.setup_toolbar()
         if self.parent_tool is None:
+            QTimer.singleShot(2500, lambda: threading.Thread(target=cleanup_update_leftovers, daemon=True).start())
             QTimer.singleShot(3000, lambda: self.check_for_updates(manual=False))
 
     def get_active_capture_layer_depth(self):

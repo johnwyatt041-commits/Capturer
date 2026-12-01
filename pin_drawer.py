@@ -144,7 +144,7 @@ def _drawer_ui_font(pt_size, weight=QFont.Normal):
     return font
 
 
-DRAG_FILE_TEMP_DIR = os.path.join(tempfile.gettempdir(), "MuriokiCapture_DragFiles")
+DRAG_FILE_TEMP_DIR = os.path.join(tempfile.gettempdir(), "Capture_DragFiles")
 
 
 def export_pixmap_as_drag_file(pixmap, max_age_sec=21600):
@@ -170,7 +170,7 @@ def export_pixmap_as_drag_file(pixmap, max_age_sec=21600):
     except Exception:
         pass
 
-    filename = f"Murioki_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.png"
+    filename = f"Capture_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.png"
     filepath = os.path.join(DRAG_FILE_TEMP_DIR, filename)
     try:
         if pixmap.save(filepath, "PNG") and os.path.isfile(filepath):
@@ -492,7 +492,7 @@ else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 def _resolve_drawer_data_dir(base_dir):
-    env_dir = os.environ.get("MURIOKI_DATA_DIR", "").strip()
+    env_dir = os.environ.get("CAPTURE_DATA_DIR", "").strip()
     if env_dir:
         return env_dir
     try:
@@ -500,7 +500,7 @@ def _resolve_drawer_data_dir(base_dir):
             return base_dir
     except OSError:
         local_root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-        return os.path.join(local_root, "MuriokiCapture")
+        return os.path.join(local_root, "Capture")
 
 DATA_DIR = _resolve_drawer_data_dir(BASE_DIR)
 DRAWER_DIR = os.path.join(DATA_DIR, "capture_drawer")

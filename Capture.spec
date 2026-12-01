@@ -8,6 +8,8 @@ datas = [
     ('app_icon.ico', '.'),
     ('app_icon.png', '.'),
     ('Updater.exe', '.'),
+    ('LICENSE', '.'),
+    ('THIRD_PARTY_LICENSES.txt', '.'),
 ]
 binaries = []
 hiddenimports = [
@@ -162,17 +164,13 @@ pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='Capture',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    upx_exclude=[],
-    runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -181,4 +179,15 @@ exe = EXE(
     entitlements_file=None,
     icon='app_icon.ico',
     manifest='app.manifest',
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name='Capture',
 )

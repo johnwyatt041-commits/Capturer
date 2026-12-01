@@ -1,0 +1,48 @@
+Third-Party Software Notices and Licenses
+===========================================
+
+This project and its binary distributions include or depend on the following third-party open-source packages:
+
+1. PyQt5 (Riverbank Computing)
+   License: GNU General Public License v3.0 (GPL-3.0)
+   Qt5 Libraries: GNU Lesser General Public License v3.0 (LGPL-3.0)
+   PyQt5-sip: BSD-2-Clause
+
+2. OpenCV (opencv-python)
+   License: Apache License 2.0
+   Note: Binary wheels bundle FFmpeg (opencv_videoio_ffmpeg*), which is licensed under LGPL-2.1+ / GPL depending on components.
+
+3. RapidOCR (rapidocr-onnxruntime)
+   License: Apache License 2.0
+
+4. ONNX Runtime (onnxruntime)
+   License: MIT License
+
+5. Pillow
+   License: Historical Permission Notice and Disclaimer / MIT-CMU License
+
+6. NumPy
+   License: BSD 3-Clause License
+
+7. Shapely & GEOS
+   License: BSD 3-Clause / LGPL-2.1+ (GEOS)
+
+8. mss
+   License: MIT License
+
+9. keyboard
+   License: MIT License
+
+10. pytesseract
+    License: Apache License 2.0
+
+11. pywin32
+    License: Python Software Foundation License (PSF)
+
+12. PyYAML
+    License: MIT License
+
+13. pyclipper
+    License: MIT License
+
+Full text of the GNU General Public License v3.0 is provided in LICENSE.
