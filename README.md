@@ -22,7 +22,9 @@
 ## 🚀 快速开始
 
 ### 直接使用
-从 [Releases](../../releases) 页面下载最新的 `Capture-v*-Windows.zip`，解压后双击目录中的 `Capture.exe` 运行即可（目录版无需每次启动解压，冷启动更快）。
+从 [Releases](../../releases) 页面按需选择以下任一方式：
+- **在线安装器（推荐，约 11 MB）**：下载 `Capture-Setup.exe`，双击选择安装目录后自动从 GitHub Releases 下载并校验安装最新版（支持创建桌面/开始菜单快捷方式）；
+- **绿色目录版（免安装）**：下载 `Capture-v*-Windows.zip`，解压后直接双击目录中的 `Capture.exe` 运行（目录版无需每次启动解压，冷启动更快）。
 
 ### 从源码运行
 ```bash
@@ -33,11 +35,12 @@ pip install PyQt5 mss opencv-python-headless pillow numpy keyboard pytesseract r
 python capture.py
 ```
 
-### 打包目录版
+### 打包目录版与在线安装器
 ```bash
 python -m PyInstaller Capture.spec
+python -m PyInstaller Installer.spec
 ```
-产物位于 `dist/Capture/`（包含 `Capture.exe` 与 `_internal/` 依赖目录）。
+目录版产物位于 `dist/Capture/`（包含 `Capture.exe` 与 `_internal/` 依赖目录），在线安装器位于 `dist/Capture-Setup.exe`。
 
 ## ⌨️ 快捷键
 
