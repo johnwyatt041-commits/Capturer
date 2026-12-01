@@ -246,7 +246,6 @@ class InstallerApp:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("Capture 安装程序")
-        self.root.geometry("540x360")
         self.root.resizable(False, False)
         self.root.configure(bg="#FAFAFA")
 
@@ -256,6 +255,10 @@ class InstallerApp:
                 self.root.iconbitmap(ico)
             except Exception:
                 pass
+
+        style = ttk.Style(self.root)
+        style.configure("TCheckbutton", background="#FAFAFA", font=("Microsoft YaHei UI", 9))
+        style.configure("TButton", padding=(12, 4), font=("Microsoft YaHei UI", 9))
 
         self._cancel_flag = threading.Event()
         self._installing = False
@@ -268,15 +271,35 @@ class InstallerApp:
         self.var_status = tk.StringVar(value="准备就绪，将从 GitHub Releases 自动下载最新版本")
 
         self._build_ui()
+        self._fit_and_center()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _fit_and_center(self):
+        self.root.update_idletasks()
+        w = max(560, self.root.winfo_reqwidth() + 24)
+        h = self.root.winfo_reqheight() + 8
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self.root.minsize(w, h)
 
     def _build_ui(self):
         pad = {"padx": 24}
         header = tk.Frame(self.root, bg="#FFFFFF", pady=16)
-        header.pack(fill="x")
+        header.pack(fill="x", side="top")
         tk.Label(header, text="Capture 安装向导", font=("Microsoft YaHei UI", 14, "bold"), bg="#FFFFFF", fg="#0D0D0D").pack(anchor="w", **pad)
         tk.Label(header, text="高效截图 · OCR 取字 · 多引擎 AI 翻译 · 屏幕录制", font=("Microsoft YaHei UI", 9), bg="#FFFFFF", fg="#6B7280").pack(anchor="w", padx=24, pady=(3, 0))
-        tk.Frame(self.root, bg="#E5E7EB", height=1).pack(fill="x")
+        tk.Frame(self.root, bg="#E5E7EB", height=1).pack(fill="x", side="top")
+
+        # 先 pack 底部按钮栏，确保任何 DPI 缩放下按钮都不会被中间内容挤出窗口
+        footer = tk.Frame(self.root, bg="#FAFAFA", pady=14)
+        footer.pack(fill="x", side="bottom")
+        self.btn_cancel = ttk.Button(footer, text="取消", command=self._on_close)
+        self.btn_cancel.pack(side="right", padx=(8, 24))
+        self.btn_install = ttk.Button(footer, text="立即安装", command=self._start_install)
+        self.btn_install.pack(side="right")
 
         body = tk.Frame(self.root, bg="#FAFAFA", pady=16)
         body.pack(fill="both", expand=True)
@@ -302,16 +325,10 @@ class InstallerApp:
         self.progress.pack(fill="x", padx=24, pady=(2, 6))
         tk.Label(body, textvariable=self.var_status, font=("Microsoft YaHei UI", 9), bg="#FAFAFA", fg="#4B5563").pack(anchor="w", **pad)
 
-        footer = tk.Frame(self.root, bg="#FAFAFA", pady=12)
-        footer.pack(fill="x", side="bottom")
-        self.btn_cancel = ttk.Button(footer, text="取消", command=self._on_close)
-        self.btn_cancel.pack(side="right", padx=(8, 24))
-        self.btn_install = ttk.Button(footer, text="立即安装", command=self._start_install)
-        self.btn_install.pack(side="right")
-
     def _browse_dir(self):
         chosen = filedialog.askdirectory(initialdir=self.var_dir.get() or os.path.expanduser("~"))
         if chosen:
+            chosen = os.path.normpath(chosen)
             if os.path.basename(chosen).lower() != APP_NAME.lower():
                 chosen = os.path.join(chosen, APP_NAME)
             self.var_dir.set(chosen)
