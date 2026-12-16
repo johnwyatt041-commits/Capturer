@@ -929,6 +929,14 @@ class PinDrawerWindow(QWidget):
     def __init__(self, main_app=None):
         super().__init__()
         self.main_app = main_app
+        self.peer_drawer = None  # 互斥展开的对端抽屉 (TextDrawerWindow)
+        self.on_position_changed = None  # 位置变更持久化回调 fn(top_offset)
+        self.top_offset = self.TOP_OFFSET
+        # 手动上下拖动抽屉位置状态
+        self._repositioning = False
+        self._reposition_started = False
+        self._reposition_start_global_y = 0
+        self._reposition_start_offset = self.TOP_OFFSET
         # 仅使用 Qt 原生透明背景，四周无任何直角黑边与系统多余边框
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.NoDropShadowWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -1051,7 +1059,7 @@ class PinDrawerWindow(QWidget):
             full_w = min(avail.width(), max(self._target_expanded_width + self.CARD_WIDTH + self.CARD_SPACING, 520))
             full_h = min(avail.height(), max(self._target_expanded_height + self.CARD_HEIGHT + self.CARD_SPACING, self.DRAWER_HEIGHT))
             full_x = avail.right() + 1 - full_w
-            full_y = max(avail.top(), min(avail.bottom() + 1 - full_h, avail.top() + self.TOP_OFFSET))
+            full_y = max(avail.top(), min(avail.bottom() + 1 - full_h, avail.top() + self.top_offset))
 
             # 临时将自身与正在拖拽的贴图窗口从屏幕截图中剔除，避免自身像素混入毛玻璃基底
             excluded_hwnds = []
@@ -1189,7 +1197,7 @@ class PinDrawerWindow(QWidget):
 
         max_drawer_h = max(
             self.DRAWER_HEIGHT,
-            min(max(self.DRAWER_HEIGHT, avail.height() - self.TOP_OFFSET - 24), int(avail.height() * 0.72)),
+            min(max(self.DRAWER_HEIGHT, avail.height() - self.top_offset - 24), int(avail.height() * 0.72)),
         )
         max_visible_rows = max(1, (max_drawer_h - chrome_v + self.CARD_SPACING) // pitch_y)
         visible_rows = min(total_rows, max_visible_rows)
@@ -1207,6 +1215,22 @@ class PinDrawerWindow(QWidget):
     def _get_grid_cols(self):
         return self._get_grid_metrics()[0]
 
+    def set_top_offset(self, offset, save=False):
+        """设置并钳制抽屉距离屏幕顶部的垂直偏移量，可选触发持久化回调。"""
+        avail = self._get_active_screen_rect()
+        max_off = max(0, avail.height() - self.DRAWER_HEIGHT - 8)
+        new_off = max(4, min(max_off, int(round(offset))))
+        if new_off != self.top_offset:
+            self.top_offset = new_off
+            self._recalc_expanded_width()
+            self._update_geometry()
+            self.update()
+        if save and callable(self.on_position_changed):
+            try:
+                self.on_position_changed(self.top_offset)
+            except Exception as e:
+                logging.debug("保存贴图抽屉位置失败: %s", e)
+
     def _update_geometry(self):
         avail = self._get_active_screen_rect()
         target_right = avail.right() + 1
@@ -1219,7 +1243,7 @@ class PinDrawerWindow(QWidget):
             t = max(0.0, min(1.0, (w - self.HANDLE_WIDTH) / float(span_w)))
             h = int(round(self.DRAWER_HEIGHT + (target_h - self.DRAWER_HEIGHT) * t))
         x = target_right - w
-        y = max(avail.top(), min(avail.bottom() + 1 - h, avail.top() + self.TOP_OFFSET))
+        y = max(avail.top(), min(avail.bottom() + 1 - h, avail.top() + self.top_offset))
         target_rect = QRect(x, y, w, h)
         if self.geometry() != target_rect:
             self.setGeometry(target_rect)
@@ -1275,7 +1299,7 @@ class PinDrawerWindow(QWidget):
         target_x = avail.right() + 1 - self._target_expanded_width
         target_y = max(
             avail.top(),
-            min(avail.bottom() + 1 - self._target_expanded_height, avail.top() + self.TOP_OFFSET),
+            min(avail.bottom() + 1 - self._target_expanded_height, avail.top() + self.top_offset),
         )
         need_bg = (
             self._frosted_bg_pixmap is None
@@ -1523,6 +1547,11 @@ class PinDrawerWindow(QWidget):
         """向左优雅展开极简储藏柜"""
         if not self.drawer_enabled or getattr(self, "_boss_hidden", False):
             return
+        if self.peer_drawer is not None and getattr(self.peer_drawer, "_is_expanded", False):
+            try:
+                self.peer_drawer.retract()
+            except Exception:
+                pass
         if not self.isVisible():
             self.show()
         self.ensure_on_top(force=True)
@@ -1620,14 +1649,31 @@ class PinDrawerWindow(QWidget):
         gpos = QCursor.pos()
 
         if not self._is_expanded:
-            # 支持多屏：光标靠近当前所在屏幕右上边缘即锚定到该屏并展开；否则稳固停留在原锚定屏
+            if self._repositioning:
+                return
+            if self.peer_drawer is not None and (
+                getattr(self.peer_drawer, "_is_external_dragging_over", False)
+                or getattr(self.peer_drawer, "_ole_dragging", False)
+                or getattr(self.peer_drawer, "_repositioning", False)
+            ):
+                return
+            # 支持多屏：光标靠近当前所在屏幕右边缘即锚定到该屏并展开；否则稳固停留在原锚定屏
             cursor_screen = QApplication.screenAt(gpos) or self._resolve_anchor_screen()
             avail = cursor_screen.availableGeometry() if cursor_screen else self._get_active_screen_rect()
             target_right = avail.right() + 1
-            top_y = avail.top() + self.TOP_OFFSET
+            top_y = avail.top() + self.top_offset
+            bot_y = top_y + self.DRAWER_HEIGHT
             dist_to_right = target_right - gpos.x()
-            in_hotspot_y = (top_y - 15 <= gpos.y() <= top_y + self.DRAWER_HEIGHT + 20)
-            if 0 <= dist_to_right <= 28 and in_hotspot_y:
+            in_hotspot_y = (top_y - 8 <= gpos.y() <= bot_y + 8)
+            if in_hotspot_y and self.peer_drawer is not None and getattr(self.peer_drawer, "drawer_enabled", False):
+                p_top = avail.top() + getattr(self.peer_drawer, "top_offset", 220)
+                p_bot = p_top + getattr(self.peer_drawer, "COLLAPSED_HEIGHT", 93)
+                if p_top - 8 <= gpos.y() <= p_bot + 8:
+                    my_dist = abs(gpos.y() - (top_y + bot_y) / 2.0)
+                    peer_dist = abs(gpos.y() - (p_top + p_bot) / 2.0)
+                    if peer_dist < my_dist:
+                        in_hotspot_y = False
+            if 0 <= dist_to_right <= 26 and in_hotspot_y:
                 if cursor_screen is not None and cursor_screen is not self._anchor_screen:
                     self._anchor_screen = cursor_screen
                     self._update_geometry()
@@ -1635,6 +1681,7 @@ class PinDrawerWindow(QWidget):
         else:
             has_popup = (
                 getattr(self, "_context_menu_open", False)
+                or self._repositioning
                 or QApplication.activePopupWidget() is not None
                 or QApplication.activeModalWidget() is not None
             )
@@ -1652,6 +1699,7 @@ class PinDrawerWindow(QWidget):
     def _on_auto_retract_timeout(self):
         if (
             getattr(self, "_context_menu_open", False)
+            or self._repositioning
             or QApplication.activePopupWidget() is not None
             or QApplication.activeModalWidget() is not None
         ):
@@ -1671,7 +1719,7 @@ class PinDrawerWindow(QWidget):
         screen = QApplication.screenAt(global_pos) or self._resolve_anchor_screen()
         avail = screen.availableGeometry() if screen else self._get_active_screen_rect()
         target_right = avail.right() + 1
-        top_y = avail.top() + self.TOP_OFFSET
+        top_y = avail.top() + self.top_offset
         dist_to_right = target_right - global_pos.x()
         dist_to_y = abs(global_pos.y() - (top_y + self.DRAWER_HEIGHT / 2))
 
@@ -2037,12 +2085,27 @@ class PinDrawerWindow(QWidget):
             self.drag_offset_y = pos.y() - self.items[self.dragging_internal_index].current_y
             return
 
-        if not self._is_expanded and self.drawer_enabled:
-            self.expand()
+        # 3. 点在抽屉空白边框/把手或收起感应条上：支持按住上下拖动调整抽屉位置
+        self._repositioning = True
+        self._reposition_started = False
+        self._reposition_start_global_y = event.globalPos().y()
+        self._reposition_start_offset = self.top_offset
+        self.auto_retract_timer.stop()
 
     def mouseMoveEvent(self, event):
         pos = event.pos()
         gpos = event.globalPos()
+
+        if self._repositioning:
+            dy = gpos.y() - self._reposition_start_global_y
+            if not self._reposition_started and abs(dy) > 4:
+                self._reposition_started = True
+                self.setCursor(Qt.SizeVerCursor)
+                self._hide_hover_preview()
+            if self._reposition_started:
+                self.set_top_offset(self._reposition_start_offset + dy, save=False)
+                self.auto_retract_timer.stop()
+            return
 
         if self.dragging_internal_index is not None and self.dragging_internal_index < len(self.items):
             self._hide_hover_preview()
@@ -2105,6 +2168,14 @@ class PinDrawerWindow(QWidget):
         if prev_card != self.hovered_card_index or prev_del != self.hovered_delete_btn_index:
             self.update()
 
+        if self._is_expanded:
+            if self.hovered_card_index is None:
+                self.setCursor(Qt.SizeVerCursor)
+            else:
+                self.setCursor(Qt.ArrowCursor)
+        else:
+            self.setCursor(Qt.SizeVerCursor)
+
         if (
             self._is_expanded
             and self.hovered_card_index is not None
@@ -2132,6 +2203,20 @@ class PinDrawerWindow(QWidget):
             return
 
         self._file_drag_armed = False
+
+        if self._repositioning:
+            was_moved = self._reposition_started
+            self._repositioning = False
+            self._reposition_started = False
+            self.setCursor(Qt.ArrowCursor)
+            if was_moved:
+                self.set_top_offset(self.top_offset, save=True)
+                if self._is_expanded:
+                    self._capture_and_blur_background()
+                    self.update()
+            elif not self._is_expanded and self.drawer_enabled:
+                self.expand()
+            return
 
         if self.is_internal_dragging and self.dragging_internal_index is not None:
             gpos = event.globalPos()

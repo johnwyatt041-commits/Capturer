@@ -21,6 +21,7 @@ temp_scroll_frames/
 temp_screen_recording/
 capture_history/
 capture_drawer/
+capture_text_drawer/
 *.lnk
 *.bak
 

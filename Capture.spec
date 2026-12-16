@@ -26,6 +26,7 @@ hiddenimports = [
     'keyboard',
     'pytesseract',
     'pin_drawer',
+    'text_drawer',
     'frosted_ui',
 ]
 

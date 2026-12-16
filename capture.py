@@ -205,12 +205,13 @@ from pin_drawer import (
     copy_pixmap_as_clipboard_file,
     _extract_pixmaps_from_mimedata,
 )
+from text_drawer import TextDrawerWindow
 from frosted_ui import FrostedBarWidget, FrostedTrayMenu, create_frosted_pixmap
 
 # ==========================================
 # 应用版本与在线更新
 # ==========================================
-APP_VERSION = "1.5.8"
+APP_VERSION = "1.6.0"
 GITHUB_REPO = "johnwyatt041-commits/Capturer"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -667,12 +668,18 @@ def load_settings():
         "hotkey_history": "",
         "hotkey_settings": "",
         "hotkey_drawer": "Ctrl+1",
+        "hotkey_text_drawer": "Ctrl+2",
         "hotkey_toggle_pins": "Ctrl+Alt+H",
         "hotkey_paste_pin": "Ctrl+Alt+V",
         "hotkey_restore_click_through": "Ctrl+Alt+T",
         "hotkey_pin_border": "",
         "pin_border_enabled": False,
         "drawer_hover_enabled": True,
+        "text_drawer_enabled": True,
+        "text_drawer_remove_on_drop": False,
+        "text_drawer_drag_sync_clipboard": False,
+        "pin_drawer_top_offset": None,
+        "text_drawer_top_offset": None,
         "auto_start": False,
         "default_save_dir": os.path.join(os.path.expanduser("~"), "Pictures"),
         "auto_save_enabled": False,
@@ -3348,6 +3355,11 @@ class OcrResultDialog(QDialog):
         self.btn_copy_source.setObjectName("codexGhostBtn")
         self.btn_copy_source.setCursor(Qt.PointingHandCursor)
         self.btn_copy_source.clicked.connect(self.copy_source)
+        self.btn_drawer_source = QPushButton("存抽屉")
+        self.btn_drawer_source.setObjectName("codexGhostBtn")
+        self.btn_drawer_source.setCursor(Qt.PointingHandCursor)
+        self.btn_drawer_source.setToolTip("将识别原文存入右侧文本抽屉")
+        self.btn_drawer_source.clicked.connect(self.send_source_to_text_drawer)
         self.btn_copy_table = QPushButton("复制为表格 (Excel)")
         self.btn_copy_table.setObjectName("codexGhostBtn")
         self.btn_copy_table.setCursor(Qt.PointingHandCursor)
@@ -3357,6 +3369,7 @@ class OcrResultDialog(QDialog):
         left_header.addWidget(left_hint)
         left_header.addStretch()
         left_header.addWidget(self.btn_copy_table)
+        left_header.addWidget(self.btn_drawer_source)
         left_header.addWidget(self.btn_copy_source)
         left_layout.addWidget(left_header_w)
 
@@ -3385,8 +3398,14 @@ class OcrResultDialog(QDialog):
         self.btn_copy_target.setObjectName("codexGhostBtn")
         self.btn_copy_target.setCursor(Qt.PointingHandCursor)
         self.btn_copy_target.clicked.connect(self.copy_target)
+        self.btn_drawer_target = QPushButton("存抽屉")
+        self.btn_drawer_target.setObjectName("codexGhostBtn")
+        self.btn_drawer_target.setCursor(Qt.PointingHandCursor)
+        self.btn_drawer_target.setToolTip("将译文存入右侧文本抽屉")
+        self.btn_drawer_target.clicked.connect(self.send_target_to_text_drawer)
         right_header.addWidget(right_title)
         right_header.addStretch()
+        right_header.addWidget(self.btn_drawer_target)
         right_header.addWidget(self.btn_copy_target)
         right_layout.addWidget(right_header_w)
 
@@ -3658,6 +3677,34 @@ class OcrResultDialog(QDialog):
         use_ai = self.combo_mode.currentData() == "ai"
         self._set_status("AI 翻译失败" if use_ai else "翻译失败", "err")
         self.target_edit.setPlaceholderText(f"翻译失败: {err}")
+
+    def _resolve_text_drawer(self):
+        for w in QApplication.topLevelWidgets():
+            if hasattr(w, "text_drawer") and getattr(w, "text_drawer", None) is not None:
+                return w.text_drawer
+        return None
+
+    def send_source_to_text_drawer(self):
+        src = self.source_edit.toPlainText().strip()
+        td = self._resolve_text_drawer()
+        if src and td is not None:
+            if not td.drawer_enabled:
+                td.set_feature_enabled(True)
+                save_settings({"text_drawer_enabled": True})
+            td.add_text_entry(plain_text=src, keep_open_ms=900)
+            self.btn_drawer_source.setText("已存入")
+            QTimer.singleShot(1500, lambda: self.btn_drawer_source.setText("存抽屉"))
+
+    def send_target_to_text_drawer(self):
+        tgt = self.target_edit.toPlainText().strip()
+        td = self._resolve_text_drawer()
+        if tgt and td is not None:
+            if not td.drawer_enabled:
+                td.set_feature_enabled(True)
+                save_settings({"text_drawer_enabled": True})
+            td.add_text_entry(plain_text=tgt, keep_open_ms=900)
+            self.btn_drawer_target.setText("已存入")
+            QTimer.singleShot(1500, lambda: self.btn_drawer_target.setText("存抽屉"))
 
     def copy_source(self):
         src = self.source_edit.toPlainText().strip()
@@ -5275,6 +5322,7 @@ def exec_text_selection_menu(parent, global_pos, text, on_copy, on_copy_table, o
     menu.setStyleSheet(CODEX_MENU_QSS)
     act_copy = menu.addAction("📋 复制选中文字 (Ctrl+C)")
     act_copy_exit = menu.addAction("✅ 复制并退出") if on_copy_exit else None
+    act_save_drawer = menu.addAction("📝 存入文本抽屉")
     act_table = menu.addAction("📊 复制为表格 (Excel)")
     act_translate = menu.addAction("🌐 翻译选中文字")
     url_match = re.search(r'https?://[^\s<>"\')\]}]+', text)
@@ -5289,6 +5337,16 @@ def exec_text_selection_menu(parent, global_pos, text, on_copy, on_copy_table, o
         on_copy()
     elif act_copy_exit is not None and chosen == act_copy_exit:
         on_copy_exit()
+    elif chosen == act_save_drawer:
+        for _w in QApplication.topLevelWidgets():
+            _td = getattr(_w, "text_drawer", None)
+            if _td is not None:
+                if not _td.drawer_enabled:
+                    _td.set_feature_enabled(True)
+                    save_settings({"text_drawer_enabled": True})
+                _td.add_text_entry(plain_text=text, keep_open_ms=900)
+                QToolTip.showText(global_pos, "📝 已存入右侧文本抽屉", None, QRect(), 1800)
+                break
     elif chosen == act_table:
         on_copy_table()
     elif chosen == act_translate:
@@ -16341,6 +16399,8 @@ class SettingsDialog(QDialog):
         card_hk_tools = CodexCard()
         self.input_hk_drawer = HotkeyRecorderWidget("默认 Ctrl+1")
         card_hk_tools.add_row("贴图储藏柜总开关", "彻底开启或禁用右侧磁吸贴图收纳抽屉", self.input_hk_drawer)
+        self.input_hk_text_drawer = HotkeyRecorderWidget("默认 Ctrl+2")
+        card_hk_tools.add_row("文本抽屉总开关", "彻底开启或禁用右侧独立文本/富文本抽屉", self.input_hk_text_drawer)
         self.input_hk_toggle_pins = HotkeyRecorderWidget("默认 Ctrl+Alt+H")
         card_hk_tools.add_row("隐藏/恢复全部贴图", "临时一键隐藏桌面贴图与抽屉，再次按下全部恢复原位", self.input_hk_toggle_pins)
         self.input_hk_paste_pin = HotkeyRecorderWidget("默认 Ctrl+Alt+V")
@@ -16434,6 +16494,12 @@ class SettingsDialog(QDialog):
         card_ux.add_row("快捷操作指引条", "识图或录屏模式显示顶部提示条（支持智能避让与拖拽隐藏）", self.cb_show_mode_hints)
         self.cb_drawer_hover = CodexSwitch()
         card_ux.add_row("开启贴图储藏柜", "在屏幕边缘启用磁吸贴图抽屉，可随时按快捷键彻底开关", self.cb_drawer_hover)
+        self.cb_text_drawer_enabled = CodexSwitch()
+        card_ux.add_row("开启文本抽屉", "在右侧贴图抽屉下方启用独立富文本 / Emoji 抽屉，悬停可放大预览", self.cb_text_drawer_enabled)
+        self.cb_text_drawer_remove_on_drop = CodexSwitch()
+        card_ux.add_row("文本拖出后自动移除", "默认关闭（拖入对话框后保留条目以便复用）；开启后拖放成功自动移除", self.cb_text_drawer_remove_on_drop)
+        self.cb_text_drawer_drag_sync_clipboard = CodexSwitch()
+        card_ux.add_row("拖动文本时同步复制到剪贴板", "默认关闭（拖拽不覆盖剪贴板，且绝不自动模拟粘贴）；开启后拖拽同时写入剪贴板", self.cb_text_drawer_drag_sync_clipboard)
         self.cb_pin_border = CodexSwitch()
         card_ux.add_row("显示贴图边框", "为所有桌面贴图绘制清晰轮廓边框，便于与背景窗口区分", self.cb_pin_border)
         p1_lay.addWidget(card_ux)
@@ -16712,6 +16778,7 @@ class SettingsDialog(QDialog):
             self.input_hk_pin,
             self.input_hk_rec,
             self.input_hk_drawer,
+            self.input_hk_text_drawer,
             self.input_hk_toggle_pins,
             self.input_hk_paste_pin,
             self.input_hk_restore_click_through,
@@ -16752,6 +16819,7 @@ class SettingsDialog(QDialog):
         self.input_hk_history.setText(s.get("hotkey_history", ""))
         self.input_hk_settings.setText(s.get("hotkey_settings", ""))
         self.input_hk_drawer.setText(s.get("hotkey_drawer", "Ctrl+1"))
+        self.input_hk_text_drawer.setText(s.get("hotkey_text_drawer", "Ctrl+2"))
         self.input_hk_toggle_pins.setText(s.get("hotkey_toggle_pins", "Ctrl+Alt+H"))
         self.input_hk_paste_pin.setText(s.get("hotkey_paste_pin", "Ctrl+Alt+V"))
         self.input_hk_restore_click_through.setText(s.get("hotkey_restore_click_through", "Ctrl+Alt+T"))
@@ -16765,6 +16833,9 @@ class SettingsDialog(QDialog):
         self.cb_auto_start.setChecked(is_autostart_enabled() if sys.platform == "win32" else bool(s.get("auto_start", False)))
         self.cb_show_mode_hints.setChecked(bool(s.get("show_mode_hints", True)))
         self.cb_drawer_hover.setChecked(bool(s.get("drawer_hover_enabled", True)))
+        self.cb_text_drawer_enabled.setChecked(bool(s.get("text_drawer_enabled", True)))
+        self.cb_text_drawer_remove_on_drop.setChecked(bool(s.get("text_drawer_remove_on_drop", False)))
+        self.cb_text_drawer_drag_sync_clipboard.setChecked(bool(s.get("text_drawer_drag_sync_clipboard", False)))
         self.cb_pin_border.setChecked(bool(s.get("pin_border_enabled", False)))
         self.cb_auto_update.setChecked(bool(s.get("auto_check_update", True)))
 
@@ -16828,6 +16899,7 @@ class SettingsDialog(QDialog):
         self.input_hk_history.setText("")
         self.input_hk_settings.setText("")
         self.input_hk_drawer.setText("Ctrl+1")
+        self.input_hk_text_drawer.setText("Ctrl+2")
         self.input_hk_toggle_pins.setText("Ctrl+Alt+H")
         self.input_hk_paste_pin.setText("Ctrl+Alt+V")
         self.input_hk_restore_click_through.setText("Ctrl+Alt+T")
@@ -16864,6 +16936,7 @@ class SettingsDialog(QDialog):
             ("hotkey_history", "截图历史记录", normalize_hotkey_str(self.input_hk_history.text())),
             ("hotkey_settings", "打开系统设置", normalize_hotkey_str(self.input_hk_settings.text())),
             ("hotkey_drawer", "贴图储藏柜总开关", normalize_hotkey_str(self.input_hk_drawer.text()) or "Ctrl+1"),
+            ("hotkey_text_drawer", "文本抽屉总开关", normalize_hotkey_str(self.input_hk_text_drawer.text()) or "Ctrl+2"),
             ("hotkey_toggle_pins", "隐藏/恢复全部贴图", normalize_hotkey_str(self.input_hk_toggle_pins.text())),
             ("hotkey_paste_pin", "剪贴板图片直接贴图", normalize_hotkey_str(self.input_hk_paste_pin.text())),
             ("hotkey_restore_click_through", "解除贴图鼠标穿透", normalize_hotkey_str(self.input_hk_restore_click_through.text()) or "Ctrl+Alt+T"),
@@ -16928,6 +17001,9 @@ class SettingsDialog(QDialog):
             "auto_start": actual_autostart,
             "show_mode_hints": self.cb_show_mode_hints.isChecked(),
             "drawer_hover_enabled": self.cb_drawer_hover.isChecked(),
+            "text_drawer_enabled": self.cb_text_drawer_enabled.isChecked(),
+            "text_drawer_remove_on_drop": self.cb_text_drawer_remove_on_drop.isChecked(),
+            "text_drawer_drag_sync_clipboard": self.cb_text_drawer_drag_sync_clipboard.isChecked(),
             "pin_border_enabled": self.cb_pin_border.isChecked(),
             "save_format": fmt_str,
             "save_quality": self.slider_quality.value(),
@@ -16958,6 +17034,12 @@ class SettingsDialog(QDialog):
             main_app = main_app.main_app_ref
         if main_app is not None and hasattr(main_app, "pin_drawer") and main_app.pin_drawer:
             main_app.pin_drawer.set_feature_enabled(self.cb_drawer_hover.isChecked())
+        if main_app is not None and hasattr(main_app, "text_drawer") and main_app.text_drawer:
+            main_app.text_drawer.apply_behavior_settings(
+                remove_on_drop=self.cb_text_drawer_remove_on_drop.isChecked(),
+                drag_sync_clipboard=self.cb_text_drawer_drag_sync_clipboard.isChecked(),
+            )
+            main_app.text_drawer.set_feature_enabled(self.cb_text_drawer_enabled.isChecked())
         if main_app is not None and hasattr(main_app, "set_pin_border_enabled"):
             main_app.set_pin_border_enabled(self.cb_pin_border.isChecked(), show_toast=False)
         if main_app is not None and hasattr(main_app, "toolbar") and isinstance(main_app.toolbar, SnipasteToolbar):
@@ -18096,6 +18178,7 @@ class GlobalHotkeyManager(QObject):
     on_history_pressed = pyqtSignal()  # 截图历史
     on_settings_pressed = pyqtSignal() # 打开系统设置
     on_drawer_pressed = pyqtSignal()   # 贴图储藏柜 (默认 Ctrl+1)
+    on_text_drawer_pressed = pyqtSignal()  # 文本抽屉 (默认 Ctrl+2)
     on_toggle_pins_pressed = pyqtSignal()  # 隐藏/恢复全部贴图与抽屉 (默认 Ctrl+Alt+H)
     on_paste_pin_pressed = pyqtSignal()    # 剪贴板图片直接贴图 (默认 Ctrl+Alt+V)
     on_restore_click_through_pressed = pyqtSignal()  # 解除所有贴图鼠标穿透 (默认 Ctrl+Alt+T)
@@ -18116,6 +18199,7 @@ class GlobalHotkeyManager(QObject):
     HOTKEY_PASTE_PIN_ID = 113
     HOTKEY_RESTORE_CT_ID = 114
     HOTKEY_PIN_BORDER_ID = 115
+    HOTKEY_TEXT_DRAWER_ID = 116
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -18200,6 +18284,7 @@ class GlobalHotkeyManager(QObject):
         hk_hist = settings.get("hotkey_history", "")
         hk_sett = settings.get("hotkey_settings", "")
         hk_drawer = settings.get("hotkey_drawer", "Ctrl+1")
+        hk_text_drawer = settings.get("hotkey_text_drawer", "Ctrl+2")
         hk_toggle_pins = settings.get("hotkey_toggle_pins", "Ctrl+Alt+H")
         hk_paste_pin = settings.get("hotkey_paste_pin", "Ctrl+Alt+V")
         hk_restore_ct = settings.get("hotkey_restore_click_through", "Ctrl+Alt+T")
@@ -18214,6 +18299,7 @@ class GlobalHotkeyManager(QObject):
         self._register_one_hotkey(self.HOTKEY_HISTORY_ID, hk_hist, self.trigger_history)
         self._register_one_hotkey(self.HOTKEY_SETTINGS_ID, hk_sett, self.trigger_settings)
         self._register_one_hotkey(self.HOTKEY_DRAWER_ID, hk_drawer, self.trigger_drawer)
+        self._register_one_hotkey(self.HOTKEY_TEXT_DRAWER_ID, hk_text_drawer, self.trigger_text_drawer)
         self._register_one_hotkey(self.HOTKEY_TOGGLE_PINS_ID, hk_toggle_pins, self.trigger_toggle_pins)
         self._register_one_hotkey(self.HOTKEY_PASTE_PIN_ID, hk_paste_pin, self.trigger_paste_pin)
         self._register_one_hotkey(self.HOTKEY_RESTORE_CT_ID, hk_restore_ct, self.trigger_restore_click_through)
@@ -18320,6 +18406,8 @@ class GlobalHotkeyManager(QObject):
             self.trigger_settings()
         elif hotkey_id == self.HOTKEY_DRAWER_ID:
             self.trigger_drawer()
+        elif hotkey_id == self.HOTKEY_TEXT_DRAWER_ID:
+            self.trigger_text_drawer()
         elif hotkey_id == self.HOTKEY_TOGGLE_PINS_ID:
             self.trigger_toggle_pins()
         elif hotkey_id == self.HOTKEY_PASTE_PIN_ID:
@@ -18395,6 +18483,13 @@ class GlobalHotkeyManager(QObject):
             self.on_drawer_pressed.emit()
         except Exception as e:
             logging.error("贴图抽屉热键触发异常: %s", e)
+
+    def trigger_text_drawer(self):
+        try:
+            logging.info("触发文本抽屉热键 at %s", time.strftime('%H:%M:%S'))
+            self.on_text_drawer_pressed.emit()
+        except Exception as e:
+            logging.error("文本抽屉热键触发异常: %s", e)
 
     def trigger_toggle_pins(self):
         try:
@@ -18578,14 +18673,30 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         self.eraser_state_saved = False
 
         if self.parent_tool is None:
-            self.pin_border_enabled = bool(load_settings().get("pin_border_enabled", False))
+            _init_settings = load_settings()
+            self.pin_border_enabled = bool(_init_settings.get("pin_border_enabled", False))
             self.capture_history = []
             self.pinned_windows = []
             self._pins_boss_hidden = False
             self._boss_hidden_pins = []
             self._boss_hidden_drawer = False
+            self._boss_hidden_text_drawer = False
             self.pin_drawer = PinDrawerWindow(main_app=self)
-            self.pin_drawer.set_feature_enabled(load_settings().get("drawer_hover_enabled", True))
+            self.pin_drawer.on_position_changed = lambda y: save_settings({"pin_drawer_top_offset": int(y)})
+            if _init_settings.get("pin_drawer_top_offset") is not None:
+                self.pin_drawer.set_top_offset(_init_settings.get("pin_drawer_top_offset"), save=False)
+            self.pin_drawer.set_feature_enabled(_init_settings.get("drawer_hover_enabled", True))
+            self.text_drawer = TextDrawerWindow(main_app=self)
+            self.text_drawer.on_position_changed = lambda y: save_settings({"text_drawer_top_offset": int(y)})
+            if _init_settings.get("text_drawer_top_offset") is not None:
+                self.text_drawer.set_top_offset(_init_settings.get("text_drawer_top_offset"), save=False)
+            self.text_drawer.apply_behavior_settings(
+                remove_on_drop=_init_settings.get("text_drawer_remove_on_drop", False),
+                drag_sync_clipboard=_init_settings.get("text_drawer_drag_sync_clipboard", False),
+            )
+            self.text_drawer.set_feature_enabled(_init_settings.get("text_drawer_enabled", True))
+            self.pin_drawer.peer_drawer = self.text_drawer
+            self.text_drawer.peer_drawer = self.pin_drawer
         else:
             self.pin_border_enabled = self.root_tool.pin_border_enabled
             self.capture_history = self.root_tool.capture_history
@@ -18593,7 +18704,9 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             self._pins_boss_hidden = False
             self._boss_hidden_pins = []
             self._boss_hidden_drawer = False
+            self._boss_hidden_text_drawer = False
             self.pin_drawer = None
+            self.text_drawer = None
 
         self.inline_editor = InlineTextEditor(self)
         self.crop_toolbar = CropToolbar(self)
@@ -18679,11 +18792,28 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             except Exception:
                 pass
 
+    def toggle_text_drawer(self):
+        """快捷键：彻底开启或关闭独立文本抽屉功能"""
+        if self.parent_tool is not None:
+            return self.root_tool.toggle_text_drawer()
+        if hasattr(self, 'text_drawer') and self.text_drawer:
+            enabled = self.text_drawer.toggle()
+            save_settings({"text_drawer_enabled": enabled})
+            try:
+                hk_td = (load_settings().get("hotkey_text_drawer", "Ctrl+2") or "").strip()
+                hint = f" (按 {hk_td} 开启)" if hk_td else ""
+                msg = "📝 文本抽屉功能已开启" if enabled else f"🚫 文本抽屉功能已关闭{hint}"
+                self._text_drawer_toast = PinToast(msg, pinned=enabled)
+                self._text_drawer_toast.show()
+            except Exception:
+                pass
+
     def toggle_all_pins_visibility(self):
         """老板键（Ctrl+Alt+H / 托盘）：一键临时隐藏全部桌面贴图与抽屉，再次触发全部恢复。"""
         if self.parent_tool is not None:
             return self.root_tool.toggle_all_pins_visibility()
         drawer = getattr(self, "pin_drawer", None)
+        text_drawer = getattr(self, "text_drawer", None)
         if not self._pins_boss_hidden:
             hidden_list = []
             for pw in list(self.pinned_windows):
@@ -18700,6 +18830,12 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
                     drawer.set_boss_hidden(True)
                 else:
                     drawer.hide()
+            self._boss_hidden_text_drawer = bool(text_drawer and text_drawer.drawer_enabled)
+            if self._boss_hidden_text_drawer:
+                if hasattr(text_drawer, "set_boss_hidden"):
+                    text_drawer.set_boss_hidden(True)
+                else:
+                    text_drawer.hide()
             self._pins_boss_hidden = True
             self._boss_toast = PinToast("👁️ 已隐藏所有贴图与抽屉（再次按键或托盘恢复）", pinned=False)
             self._boss_toast.show()
@@ -18718,7 +18854,14 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
                 else:
                     drawer.show()
                     drawer.ensure_on_top(force=True)
+            if getattr(self, "_boss_hidden_text_drawer", False) and text_drawer and text_drawer.drawer_enabled:
+                if hasattr(text_drawer, "set_boss_hidden"):
+                    text_drawer.set_boss_hidden(False)
+                else:
+                    text_drawer.show()
+                    text_drawer.ensure_on_top(force=True)
             self._boss_hidden_drawer = False
+            self._boss_hidden_text_drawer = False
             self._pins_boss_hidden = False
             self._boss_toast = PinToast("👁️ 已恢复所有贴图与抽屉", pinned=True)
             self._boss_toast.show()
@@ -19364,17 +19507,18 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             self.crop_toolbar.hide()
         self.reset_button_styles()
 
-        drawer = getattr(root, "pin_drawer", None)
-        drawer_temporarily_hidden = False
-        if drawer is not None:
-            if hasattr(drawer, "_hide_hover_preview"):
-                drawer._hide_hover_preview()
-            if getattr(drawer, "_is_expanded", False):
-                drawer.retract()
-            if drawer.isVisible() and getattr(drawer, "_drawer_width", 0) > getattr(drawer, "HANDLE_WIDTH", 16) + 4:
-                drawer.hide()
-                drawer_temporarily_hidden = True
-                QApplication.processEvents()
+        drawers_to_restore = []
+        for _d in (getattr(root, "pin_drawer", None), getattr(root, "text_drawer", None)):
+            if _d is not None:
+                if hasattr(_d, "_hide_hover_preview"):
+                    _d._hide_hover_preview()
+                if getattr(_d, "_is_expanded", False):
+                    _d.retract()
+                if _d.isVisible() and getattr(_d, "_drawer_width", 0) > getattr(_d, "HANDLE_WIDTH", 16) + 4:
+                    _d.hide()
+                    drawers_to_restore.append(_d)
+        if drawers_to_restore:
+            QApplication.processEvents()
 
         t2 = _time.time()
         screen = QApplication.primaryScreen()
@@ -19413,8 +19557,9 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         WindowPinManager.get_instance().set_overlay_suppressed(True)
         self._suppressed_pin_overlay = True
 
-        if drawer_temporarily_hidden and drawer is not None and not getattr(drawer, "_boss_hidden", False):
-            drawer.ensure_on_top()
+        for _d in drawers_to_restore:
+            if _d is not None and not getattr(_d, "_boss_hidden", False):
+                _d.ensure_on_top()
         t3 = _time.time()
         self.original_screen_image = self.original_screen.toImage()
         self.blurred_screen = create_frosted_pixmap(self.original_screen, self.original_screen.width(), self.original_screen.height())
@@ -22462,6 +22607,10 @@ class AppTrayIcon(QSystemTrayIcon):
         drawer_action.triggered.connect(self.main_app.toggle_drawer)
         menu.addAction(drawer_action)
         self._drawer_action = drawer_action
+        text_drawer_action = QAction("📝 文本抽屉", menu)
+        text_drawer_action.triggered.connect(self.main_app.toggle_text_drawer)
+        menu.addAction(text_drawer_action)
+        self._text_drawer_action = text_drawer_action
         menu.addSeparator()
         win_pin_action = QAction("📌 窗口置顶 (DeskPin)", menu)
         win_pin_action.triggered.connect(self.main_app.activate_window_pin)
@@ -22509,6 +22658,7 @@ class AppTrayIcon(QSystemTrayIcon):
             hk_pin = _hk("hotkey_pin", "F3") or "F3"
             hk_rec = _hk("hotkey_record", "F4") or "F4"
             hk_drawer = _hk("hotkey_drawer", "Ctrl+1")
+            hk_text_drawer = _hk("hotkey_text_drawer", "Ctrl+2")
             hk_boss = _hk("hotkey_toggle_pins", "")
             hk_paste_pin = _hk("hotkey_paste_pin", "")
             hk_ct = _hk("hotkey_restore_click_through", "")
@@ -22527,6 +22677,7 @@ class AppTrayIcon(QSystemTrayIcon):
                 (getattr(self, "_pin_action", None), "📌 贴图置顶", hk_pin),
                 (getattr(self, "_paste_pin_action", None), "📋 剪贴板图片贴图", hk_paste_pin),
                 (getattr(self, "_drawer_action", None), "🗄️ 贴图抽屉", hk_drawer),
+                (getattr(self, "_text_drawer_action", None), "📝 文本抽屉", hk_text_drawer),
                 (getattr(self, "_win_pin_action", None), "📌 窗口置顶 (DeskPin)", hk_win_pin),
                 (getattr(self, "_scroll_action", None), "📜 滚动截图 (Scroll)", hk_scroll),
                 (getattr(self, "_history_action", None), "📜 截图历史 (History)", hk_history),
@@ -22585,6 +22736,11 @@ class AppTrayIcon(QSystemTrayIcon):
         if hasattr(self.main_app, 'pin_drawer') and self.main_app.pin_drawer:
             try:
                 self.main_app.pin_drawer.close()
+            except Exception:
+                pass
+        if hasattr(self.main_app, 'text_drawer') and self.main_app.text_drawer:
+            try:
+                self.main_app.text_drawer.close()
             except Exception:
                 pass
         if hasattr(self.main_app, '_cleanup_recording_ui'):
@@ -22740,6 +22896,7 @@ if __name__ == '__main__':
         hotkey_mgr.on_history_pressed.connect(ex.show_history_dialog)
         hotkey_mgr.on_settings_pressed.connect(ex.show_settings_dialog)
         hotkey_mgr.on_drawer_pressed.connect(ex.toggle_drawer)
+        hotkey_mgr.on_text_drawer_pressed.connect(ex.toggle_text_drawer)
         hotkey_mgr.on_toggle_pins_pressed.connect(ex.toggle_all_pins_visibility)
         hotkey_mgr.on_paste_pin_pressed.connect(ex.paste_clipboard_as_pin)
         hotkey_mgr.on_restore_click_through_pressed.connect(ex.restore_all_click_through)
