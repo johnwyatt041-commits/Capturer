@@ -17169,6 +17169,7 @@ class SettingsDialog(QDialog):
         self._cur_trans_provider = "volc"
         self._syncing_ai_fields = False
         self.setWindowTitle("系统设置 - Capture")
+        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
         self.resize(790, 560)
         self.setMinimumSize(680, 440)
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -17432,16 +17433,16 @@ class SettingsDialog(QDialog):
         side_lay.addLayout(brand_row)
 
         self._nav_specs = [
-            ("shortcuts", "快捷键", "快捷键", "点击右侧按键槽后直接按下按键或组合键完成录制，按 Delete 或 × 清除", True),
-            ("general", "通用与保存", "通用与保存", "管理开机启动、默认存储路径、导出格式与工作区交互偏好", False),
-            ("ai", "AI 与翻译", "AI 与翻译", "配置智谱 GLM、火山方舟、DeepSeek、Gemini、OpenAI 识图与翻译服务", False),
-            ("update", "软件更新", "软件更新", "查看版本信息、自动检测策略与 GitHub 官方发行页", False),
+            ("shortcuts", "快捷键", "快捷键", True),
+            ("general", "通用与保存", "通用与保存", False),
+            ("ai", "AI 与翻译", "AI 与翻译", False),
+            ("update", "软件更新", "软件更新", False),
         ]
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
         self._nav_buttons = []
 
-        for idx, (icon_key, nav_label, _, _, _) in enumerate(self._nav_specs):
+        for idx, (icon_key, nav_label, _, _) in enumerate(self._nav_specs):
             btn = QPushButton(f"  {nav_label}")
             btn.setObjectName("codexNavBtn")
             btn.setCheckable(True)
@@ -17456,37 +17457,18 @@ class SettingsDialog(QDialog):
             side_lay.addWidget(btn)
 
         side_lay.addStretch(1)
-
-        side_foot = QLabel("配置实时写入本地\ncapture_settings.json")
-        side_foot.setToolTip(SETTINGS_FILE)
-        side_foot.setStyleSheet("""
-            color: #8E8EA0;
-            font-size: 11px;
-            padding: 8px 8px 2px 8px;
-            line-height: 1.35;
-            background: transparent;
-        """)
-        side_lay.addWidget(side_foot)
         return sidebar
 
     def _build_header(self):
         header = QWidget()
         header.setObjectName("codexHeader")
         hdr_lay = QHBoxLayout(header)
-        hdr_lay.setContentsMargins(26, 16, 26, 14)
+        hdr_lay.setContentsMargins(26, 14, 26, 14)
         hdr_lay.setSpacing(12)
 
-        hdr_text_col = QVBoxLayout()
-        hdr_text_col.setContentsMargins(0, 0, 0, 0)
-        hdr_text_col.setSpacing(3)
         self.lbl_page_title = QLabel(self._nav_specs[0][2])
         self.lbl_page_title.setStyleSheet("font-size: 16.5px; font-weight: 600; color: #0D0D0D;")
-        hdr_text_col.addWidget(self.lbl_page_title)
-
-        self.lbl_page_desc = QLabel(self._nav_specs[0][3])
-        self.lbl_page_desc.setStyleSheet("font-size: 12px; color: #71717A;")
-        hdr_text_col.addWidget(self.lbl_page_desc)
-        hdr_lay.addLayout(hdr_text_col, 1)
+        hdr_lay.addWidget(self.lbl_page_title, 1)
 
         self.btn_reset_hk = QPushButton("恢复默认快捷键")
         self.btn_reset_hk.setObjectName("codexSecondaryBtn")
@@ -17507,45 +17489,45 @@ class SettingsDialog(QDialog):
         self._add_section_label(p0_lay, "核心截图与录制")
         card_hk_core = CodexCard()
         self.input_hk_snip = HotkeyRecorderWidget("默认 F1")
-        card_hk_core.add_row("屏幕截图", "框选屏幕区域进行标注、复制、保存或贴图", self.input_hk_snip)
+        card_hk_core.add_row("屏幕截图", "", self.input_hk_snip)
         self.input_hk_ocr = HotkeyRecorderWidget("默认 F2")
-        card_hk_core.add_row("识图与翻译", "选取屏幕文字区域进行 OCR 提取与智能翻译", self.input_hk_ocr)
+        card_hk_core.add_row("识图与翻译", "", self.input_hk_ocr)
         self.input_hk_pin = HotkeyRecorderWidget("默认 F3")
-        card_hk_core.add_row("贴图置顶", "将剪贴板内容或所选区域作为悬浮贴图置顶", self.input_hk_pin)
+        card_hk_core.add_row("贴图置顶", "", self.input_hk_pin)
         self.input_hk_rec = HotkeyRecorderWidget("默认 F4")
-        card_hk_core.add_row("屏幕录制", "录制选定区域为 MP4 高清视频或 GIF 动图", self.input_hk_rec)
+        card_hk_core.add_row("屏幕录制", "", self.input_hk_rec)
         p0_lay.addWidget(card_hk_core)
 
         self._add_section_label(p0_lay, "效率工具与窗口")
         card_hk_tools = CodexCard()
         self.input_hk_drawer = HotkeyRecorderWidget("默认 Ctrl+1")
-        card_hk_tools.add_row("贴图储藏柜总开关", "彻底开启或禁用右侧磁吸贴图收纳抽屉", self.input_hk_drawer)
+        card_hk_tools.add_row("贴图储藏柜总开关", "", self.input_hk_drawer)
         self.input_hk_text_drawer = HotkeyRecorderWidget("默认 Ctrl+2")
-        card_hk_tools.add_row("文本抽屉总开关", "彻底开启或禁用右侧独立文本/富文本抽屉", self.input_hk_text_drawer)
+        card_hk_tools.add_row("文本抽屉总开关", "", self.input_hk_text_drawer)
         self.input_hk_toggle_pins = HotkeyRecorderWidget("默认 Ctrl+Alt+H")
-        card_hk_tools.add_row("隐藏/恢复全部贴图", "临时一键隐藏桌面贴图与抽屉，再次按下全部恢复原位", self.input_hk_toggle_pins)
+        card_hk_tools.add_row("隐藏/恢复全部贴图", "", self.input_hk_toggle_pins)
         self.input_hk_paste_pin = HotkeyRecorderWidget("默认 Ctrl+Alt+V")
-        card_hk_tools.add_row("剪贴板图片直接贴图", "直接把剪贴板最新复制的图片或图片文件置顶贴图", self.input_hk_paste_pin)
+        card_hk_tools.add_row("剪贴板图片直接贴图", "", self.input_hk_paste_pin)
         self.input_hk_restore_click_through = HotkeyRecorderWidget("默认 Ctrl+Alt+T")
-        card_hk_tools.add_row("解除贴图鼠标穿透", "一键恢复所有开启鼠标穿透的桌面贴图，防止无法点击关闭", self.input_hk_restore_click_through)
+        card_hk_tools.add_row("解除贴图鼠标穿透", "", self.input_hk_restore_click_through)
         self.input_hk_pin_border = HotkeyRecorderWidget("点击录制")
-        card_hk_tools.add_row("切换贴图边框", "一键开启或关闭全部桌面贴图的轮廓边框", self.input_hk_pin_border)
+        card_hk_tools.add_row("切换贴图边框", "", self.input_hk_pin_border)
         self.input_hk_win_pin = HotkeyRecorderWidget("点击录制")
-        card_hk_tools.add_row("窗口置顶 (DeskPin)", "将当前鼠标所在应用窗口固定在最前端", self.input_hk_win_pin)
+        card_hk_tools.add_row("窗口置顶 (DeskPin)", "", self.input_hk_win_pin)
         self.input_hk_scroll = HotkeyRecorderWidget("点击录制")
-        card_hk_tools.add_row("滚动长截图", "自动向下滚动拼接超长网页或文档内容", self.input_hk_scroll)
+        card_hk_tools.add_row("滚动长截图", "", self.input_hk_scroll)
         self.input_hk_history = HotkeyRecorderWidget("点击录制")
-        card_hk_tools.add_row("截图历史记录", "快速浏览、重新编辑、复制或另存历史截图", self.input_hk_history)
+        card_hk_tools.add_row("截图历史记录", "", self.input_hk_history)
         self.input_hk_settings = HotkeyRecorderWidget("点击录制")
-        card_hk_tools.add_row("打开系统设置", "从后台随时快速唤出设置面板", self.input_hk_settings)
+        card_hk_tools.add_row("打开系统设置", "", self.input_hk_settings)
         p0_lay.addWidget(card_hk_tools)
 
-        self._add_section_label(p0_lay, "截图底部工具栏工具（仅截图编辑时生效，默认不绑定）")
+        self._add_section_label(p0_lay, "截图工具栏（仅编辑时生效）")
         card_hk_toolbar = CodexCard()
         self.toolbar_hk_inputs = {}
-        for cfg_key, _action_id, _kind, label, desc in TOOLBAR_TOOL_HOTKEY_SPECS:
+        for cfg_key, _action_id, _kind, label, _desc in TOOLBAR_TOOL_HOTKEY_SPECS:
             recorder = HotkeyRecorderWidget("点击录制")
-            card_hk_toolbar.add_row(label, desc, recorder)
+            card_hk_toolbar.add_row(label, "", recorder)
             self.toolbar_hk_inputs[cfg_key] = recorder
         p0_lay.addWidget(card_hk_toolbar)
 
@@ -17575,15 +17557,15 @@ class SettingsDialog(QDialog):
         btn_browse_dir.setCursor(Qt.PointingHandCursor)
         btn_browse_dir.clicked.connect(self._browse_save_dir)
         dir_box.addWidget(btn_browse_dir)
-        card_save.add_row("默认保存目录", "另存与自动备份副本的本地存放文件夹", dir_wrap)
+        card_save.add_row("默认保存目录", "", dir_wrap)
 
         self.cb_auto_save = CodexSwitch()
-        card_save.add_row("静默自动保存", "截图或复制完成后，自动在后台保存一份副本到默认目录", self.cb_auto_save)
+        card_save.add_row("静默自动保存", "", self.cb_auto_save)
 
         self.combo_format = CodexComboBox()
         self.combo_format.setFixedWidth(185)
         self.combo_format.addItems(["PNG (*.png)", "JPEG (*.jpg)", "WebP (*.webp)"])
-        card_save.add_row("默认输出格式", "自动保存与快捷导出使用的图像编码格式", self.combo_format)
+        card_save.add_row("默认输出格式", "", self.combo_format)
 
         qual_wrap = QWidget()
         qual_wrap.setObjectName("codexQualWrap")
@@ -17604,25 +17586,25 @@ class SettingsDialog(QDialog):
         self.slider_quality.valueChanged.connect(lambda v: self.lbl_qual_val.setText(f"{v}%"))
         qual_box.addWidget(self.slider_quality, 1)
         qual_box.addWidget(self.lbl_qual_val)
-        card_save.add_row("有损压缩画质", "应用于 JPEG / WebP 格式输出质量（70% - 100%）", qual_wrap)
+        card_save.add_row("JPEG / WebP 画质", "", qual_wrap)
         p1_lay.addWidget(card_save)
 
         self._add_section_label(p1_lay, "启动与工作区交互")
         card_ux = CodexCard()
         self.cb_auto_start = CodexSwitch()
-        card_ux.add_row("开机自启动", "随 Windows 系统登录自动在后台静默启动（仅写入当前用户启动项）", self.cb_auto_start)
+        card_ux.add_row("开机自启动", "", self.cb_auto_start)
         self.cb_show_mode_hints = CodexSwitch()
-        card_ux.add_row("快捷操作指引条", "识图或录屏模式显示顶部提示条（支持智能避让与拖拽隐藏）", self.cb_show_mode_hints)
+        card_ux.add_row("快捷操作指引条", "", self.cb_show_mode_hints)
         self.cb_drawer_hover = CodexSwitch()
-        card_ux.add_row("开启贴图储藏柜", "在屏幕边缘启用磁吸贴图抽屉，可随时按快捷键彻底开关", self.cb_drawer_hover)
+        card_ux.add_row("开启贴图储藏柜", "", self.cb_drawer_hover)
         self.cb_text_drawer_enabled = CodexSwitch()
-        card_ux.add_row("开启文本抽屉", "在右侧贴图抽屉下方启用独立富文本 / Emoji 抽屉，悬停可放大预览", self.cb_text_drawer_enabled)
+        card_ux.add_row("开启文本抽屉", "", self.cb_text_drawer_enabled)
         self.cb_text_drawer_remove_on_drop = CodexSwitch()
-        card_ux.add_row("文本拖出后自动移除", "默认关闭（拖入对话框后保留条目以便复用）；开启后拖放成功自动移除", self.cb_text_drawer_remove_on_drop)
+        card_ux.add_row("文本拖出后自动移除", "", self.cb_text_drawer_remove_on_drop)
         self.cb_text_drawer_drag_sync_clipboard = CodexSwitch()
-        card_ux.add_row("拖动文本时同步复制到剪贴板", "默认关闭（拖拽不覆盖剪贴板，且绝不自动模拟粘贴）；开启后拖拽同时写入剪贴板", self.cb_text_drawer_drag_sync_clipboard)
+        card_ux.add_row("拖动文本时同步复制到剪贴板", "", self.cb_text_drawer_drag_sync_clipboard)
         self.cb_pin_border = CodexSwitch()
-        card_ux.add_row("显示贴图边框", "为所有桌面贴图绘制清晰轮廓边框，便于与背景窗口区分", self.cb_pin_border)
+        card_ux.add_row("显示贴图边框", "", self.cb_pin_border)
         p1_lay.addWidget(card_ux)
         p1_lay.addStretch(1)
         return p1_scroll
@@ -17659,9 +17641,9 @@ class SettingsDialog(QDialog):
         self._add_section_label(p2_lay, "AI 多模态文字识别 (OCR)")
         card_ocr = CodexCard()
         self.cb_ai_ocr = CodexSwitch()
-        card_ocr.add_row("启用 AI 多模态识图", "开启后优先使用所选视觉大模型识别复杂排版、公式与代码片段", self.cb_ai_ocr)
+        card_ocr.add_row("启用 AI 多模态识图", "", self.cb_ai_ocr)
         self.cb_ocr_sea_langs = CodexSwitch()
-        card_ocr.add_row("启用东南亚语言扩展 (泰/越/菲)", "默认仅使用中英引擎防误识；需离线识别泰文、越南文或菲律宾文时开启", self.cb_ocr_sea_langs)
+        card_ocr.add_row("启用东南亚语言扩展 (泰/越/菲)", "", self.cb_ocr_sea_langs)
 
         self.combo_ocr_lang_mode = CodexComboBox()
         self.combo_ocr_lang_mode.setFixedWidth(220)
@@ -17670,69 +17652,69 @@ class SettingsDialog(QDialog):
         self.combo_ocr_lang_mode.addItem("手动优先：泰语 (tha)", "tha")
         self.combo_ocr_lang_mode.addItem("手动优先：越南语 (vie)", "vie")
         self.combo_ocr_lang_mode.addItem("手动优先：菲律宾语 (fil)", "fil")
-        card_ocr.add_row("本地 OCR 语言模式", "手动选泰语或越南语时直接优先采用对应语言包，不依赖低置信度触发", self.combo_ocr_lang_mode)
+        card_ocr.add_row("本地 OCR 语言模式", "", self.combo_ocr_lang_mode)
 
         self.combo_ocr_provider = CodexComboBox()
         self.combo_ocr_provider.setFixedWidth(220)
         for pid in AI_OCR_PROVIDER_ORDER:
             self.combo_ocr_provider.addItem(AI_PROVIDER_SPECS[pid]["name"], pid)
         self.combo_ocr_provider.currentIndexChanged.connect(self._on_ocr_provider_changed)
-        card_ocr.add_row("识图服务商", "支持智谱 GLM（含 GLM-OCR）、Google Gemini、OpenAI 及兼容接口", self.combo_ocr_provider)
+        card_ocr.add_row("识图服务商", "", self.combo_ocr_provider)
 
         key_ocr_wrap, self.input_ocr_key = self._make_secret_key_input("输入对应服务商的 API Key")
         self.input_ocr_key.textChanged.connect(lambda txt: self._sync_shared_provider_field("key", "ocr", txt))
-        card_ocr.add_row("识图 API Key", "用于鉴权访问所选服务商接口（本地 DPAPI 加密保存）", key_ocr_wrap)
+        card_ocr.add_row("识图 API Key", "", key_ocr_wrap)
 
         self.input_ocr_model = QLineEdit()
         self.input_ocr_model.setFixedWidth(240)
-        card_ocr.add_row("识图模型名称", "填写对应服务商的视觉模型标识，留空使用默认模型", self.input_ocr_model)
+        card_ocr.add_row("识图模型名称", "", self.input_ocr_model)
 
         self.input_ocr_url = QLineEdit()
         self.input_ocr_url.setFixedWidth(240)
         self.input_ocr_url.setPlaceholderText("留空使用官方默认地址 (仅限 HTTPS 或本机)")
         self.input_ocr_url.textChanged.connect(lambda txt: self._sync_shared_provider_field("url", "ocr", txt))
-        card_ocr.add_row("自定义接口地址 (可选)", "默认仅允许 HTTPS，显式本机地址 (localhost/127.0.0.1/::1) 例外", self.input_ocr_url)
+        card_ocr.add_row("自定义接口地址 (可选)", "", self.input_ocr_url)
 
         custom_key_ocr_wrap, self.input_ocr_custom_key = self._make_secret_key_input("仅用于自定义地址的独立 API Key")
         self.input_ocr_custom_key.textChanged.connect(lambda txt: self._sync_shared_provider_field("custom_key", "ocr", txt))
-        card_ocr.add_row("自定义端点 API Key", "仅在填写自定义地址时使用，绝不自动携带其他服务商密钥", custom_key_ocr_wrap)
+        card_ocr.add_row("自定义端点 API Key", "", custom_key_ocr_wrap)
         p2_lay.addWidget(card_ocr)
 
         self._add_section_label(p2_lay, "AI 大模型智能翻译")
         card_trans = CodexCard()
         self.cb_ai_trans = CodexSwitch()
-        card_trans.add_row("启用 AI 智能翻译", "利用所选大模型结合上下文语境精准翻译截屏与图片文本", self.cb_ai_trans)
+        card_trans.add_row("启用 AI 智能翻译", "", self.cb_ai_trans)
 
         self.combo_trans_provider = CodexComboBox()
         self.combo_trans_provider.setFixedWidth(220)
         for pid in AI_TRANS_PROVIDER_ORDER:
             self.combo_trans_provider.addItem(AI_PROVIDER_SPECS[pid]["name"], pid)
         self.combo_trans_provider.currentIndexChanged.connect(self._on_trans_provider_changed)
-        card_trans.add_row("翻译服务商", "支持火山方舟、智谱 GLM、DeepSeek、Google Gemini、OpenAI", self.combo_trans_provider)
+        card_trans.add_row("翻译服务商", "", self.combo_trans_provider)
 
         key_trans_wrap, self.input_trans_key = self._make_secret_key_input("输入对应服务商的 API Key")
         self.input_trans_key.textChanged.connect(lambda txt: self._sync_shared_provider_field("key", "trans", txt))
-        card_trans.add_row("翻译 API Key", "所选服务商的 API 密钥凭证（本地 DPAPI 加密保存）", key_trans_wrap)
+        card_trans.add_row("翻译 API Key", "", key_trans_wrap)
 
         self.input_trans_model = QLineEdit()
         self.input_trans_model.setFixedWidth(240)
-        card_trans.add_row("模型 / 接入点 ID", "火山方舟请填写个人 Endpoint ID（ep-...）；其他服务商填模型名", self.input_trans_model)
+        card_trans.add_row("模型 / 接入点 ID", "", self.input_trans_model)
 
         self.input_trans_url = QLineEdit()
         self.input_trans_url.setFixedWidth(240)
         self.input_trans_url.setPlaceholderText("留空使用官方默认地址 (仅限 HTTPS 或本机)")
         self.input_trans_url.textChanged.connect(lambda txt: self._sync_shared_provider_field("url", "trans", txt))
-        card_trans.add_row("自定义接口地址 (可选)", "默认仅允许 HTTPS，显式本机地址 (localhost/127.0.0.1/::1) 例外", self.input_trans_url)
+        card_trans.add_row("自定义接口地址 (可选)", "", self.input_trans_url)
 
         custom_key_trans_wrap, self.input_trans_custom_key = self._make_secret_key_input("仅用于自定义地址的独立 API Key")
         self.input_trans_custom_key.textChanged.connect(lambda txt: self._sync_shared_provider_field("custom_key", "trans", txt))
-        card_trans.add_row("自定义端点 API Key", "仅在填写自定义地址时使用，绝不自动携带其他服务商密钥", custom_key_trans_wrap)
+        card_trans.add_row("自定义端点 API Key", "", custom_key_trans_wrap)
 
         self.combo_trans_display = CodexComboBox()
         self.combo_trans_display.setFixedWidth(220)
         self.combo_trans_display.addItem("双栏对照（原图 / 译文）", "dialog")
         self.combo_trans_display.addItem("单图覆盖（直接看译文）", "overlay")
-        card_trans.add_row("翻译结果视图", "一键识图翻译完成后的默认结果展示模式", self.combo_trans_display)
+        card_trans.add_row("翻译结果视图", "", self.combo_trans_display)
         p2_lay.addWidget(card_trans)
         p2_lay.addStretch(1)
         return p2_scroll
@@ -17840,10 +17822,10 @@ class SettingsDialog(QDialog):
                 color: #0D0D0D;
             }}
         """)
-        card_up.add_row("当前运行版本", "Capture 桌面版核心程序", ver_pill)
+        card_up.add_row("当前运行版本", "", ver_pill)
 
         self.cb_auto_update = CodexSwitch()
-        card_up.add_row("启动时自动检查更新", "后台静默检索 GitHub Releases（每 24 小时最多检查一次）", self.cb_auto_update)
+        card_up.add_row("启动时自动检查更新", "", self.cb_auto_update)
 
         up_btns_wrap = QWidget()
         up_btns_wrap.setObjectName("codexUpBtns")
@@ -17864,7 +17846,7 @@ class SettingsDialog(QDialog):
         btn_release_page.setCursor(Qt.PointingHandCursor)
         btn_release_page.clicked.connect(lambda: webbrowser.open(GITHUB_RELEASES_PAGE))
         up_btn_row.addWidget(btn_release_page)
-        card_up.add_row("手动检查更新", "发现新版后支持直接查看发行说明并一键下载自动替换重启", up_btns_wrap)
+        card_up.add_row("手动检查更新", "", up_btns_wrap)
         p3_lay.addWidget(card_up)
         p3_lay.addStretch(1)
         return p3_scroll
@@ -17875,10 +17857,6 @@ class SettingsDialog(QDialog):
         foot_lay = QHBoxLayout(footer)
         foot_lay.setContentsMargins(26, 12, 26, 12)
         foot_lay.setSpacing(10)
-
-        foot_hint = QLabel("点击「保存并应用」后，热键与面板配置将立即生效")
-        foot_hint.setStyleSheet("font-size: 11.5px; color: #8E8EA0; background: transparent;")
-        foot_lay.addWidget(foot_hint)
         foot_lay.addStretch(1)
 
         btn_cancel = QPushButton("取消")
@@ -17916,9 +17894,8 @@ class SettingsDialog(QDialog):
     def _switch_page(self, index):
         if 0 <= index < len(self._nav_specs):
             self.pages.setCurrentIndex(index)
-            _, _, title, desc, show_reset = self._nav_specs[index]
+            _, _, title, show_reset = self._nav_specs[index]
             self.lbl_page_title.setText(title)
-            self.lbl_page_desc.setText(desc)
             self.btn_reset_hk.setVisible(show_reset)
             for idx, (btn, icon_key) in enumerate(self._nav_buttons):
                 btn.setIcon(_create_codex_icon(icon_key, "#0D0D0D" if idx == index else "#52525B", 16))
@@ -24646,6 +24623,7 @@ if __name__ == '__main__':
     try:
         if hasattr(Qt, 'AA_EnableHighDpiScaling'): QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
         if hasattr(Qt, 'AA_UseHighDpiPixmaps'): QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+        if hasattr(Qt, 'AA_DisableWindowContextHelpButton'): QApplication.setAttribute(Qt.AA_DisableWindowContextHelpButton, True)
         if hasattr(Qt, 'HighDpiScaleFactorRoundingPolicy'):
             QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
