@@ -24628,7 +24628,18 @@ def check_local_ocr_dependencies():
 if __name__ == '__main__':
     if "--check-deps" in sys.argv[1:]:
         rep = check_local_ocr_dependencies()
-        print(json.dumps(rep, ensure_ascii=False, indent=2))
+        out_txt = json.dumps(rep, ensure_ascii=False, indent=2) + "\n"
+        if sys.stdout is not None:
+            buf = getattr(sys.stdout, "buffer", None)
+            if buf is not None:
+                buf.write(out_txt.encode("utf-8"))
+                buf.flush()
+            else:
+                try:
+                    sys.stdout.write(out_txt)
+                except UnicodeEncodeError:
+                    sys.stdout.write(json.dumps(rep, ensure_ascii=True, indent=2) + "\n")
+                sys.stdout.flush()
         sys.exit(0)
     app = None
     single_instance_listener = None
