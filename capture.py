@@ -31,6 +31,8 @@ import re
 import json
 import hashlib
 import threading
+import unicodedata
+import uuid
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -563,6 +565,85 @@ _SECRET_SETTINGS_KEYS = (
     "openai_api_key",
 )
 _DPAPI_PREFIX = "dpapi:"
+_LAST_SETTINGS_SAVE_ERROR = ""
+
+
+class SecretProtectionError(RuntimeError):
+    """Windows DPAPI 密钥加密失败异常（禁止回退明文保存）。"""
+    pass
+
+
+def _atomic_write_json(dst_path, data):
+    """使用同目录临时文件 + fsync + os.replace 原子写入 JSON，失败自动清理临时文件。"""
+    abs_path = os.path.abspath(dst_path)
+    parent = os.path.dirname(abs_path)
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{abs_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_save_pixmap(pixmap, dst_path, fmt="PNG", quality=-1):
+    """使用同目录临时文件 + os.replace 原子保存 QPixmap，并校验保存结果与文件非空。"""
+    if pixmap is None or pixmap.isNull():
+        return False, "图像数据为空"
+    abs_path = os.path.abspath(dst_path)
+    parent = os.path.dirname(abs_path)
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{abs_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        ok = bool(pixmap.save(tmp_path, fmt, quality))
+        if not ok or not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) <= 0:
+            raise OSError(f"写入图片失败: {abs_path}")
+        os.replace(tmp_path, abs_path)
+        return True, ""
+    except Exception as e:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        return False, str(e)
+
+
+def is_loopback_host(hostname):
+    host = str(hostname or "").strip().lower().strip("[]")
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+def validate_custom_api_url(url):
+    """校验自定义 AI API 地址：默认仅允许 HTTPS，显式本机地址 (localhost/127.0.0.1/::1) 可用 HTTP。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return True, ""
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except Exception:
+        return False, "自定义 API 地址格式无效。"
+    scheme = (parsed.scheme or "").lower()
+    host = parsed.hostname or ""
+    if not scheme or not host:
+        return False, "自定义 API 地址必须包含协议与主机名（例如 https://api.example.com/v1）。"
+    if parsed.username is not None or parsed.password is not None:
+        return False, "自定义 API 地址中不允许包含用户名或密码。"
+    if scheme == "https":
+        return True, raw
+    if scheme == "http" and is_loopback_host(host):
+        return True, raw
+    if scheme == "http":
+        return False, "自定义 API 地址默认仅允许 HTTPS；仅显式本机地址（localhost / 127.0.0.1 / ::1）允许使用 HTTP。"
+    return False, f"不支持的自定义 API 协议：{scheme}（仅允许 HTTPS 或本机 HTTP）。"
 
 
 class _DPAPIDataBlob(ctypes.Structure):
@@ -612,11 +693,13 @@ def _protect_secret(value):
         return s
     try:
         encrypted = _dpapi_transform(s.encode("utf-8"), protect=True)
-        if encrypted:
-            return _DPAPI_PREFIX + base64.b64encode(encrypted).decode("ascii")
     except Exception as e:
-        logging.warning("DPAPI 加密配置密钥失败，回退明文保存: %s", e)
-    return s
+        logging.error("DPAPI 加密配置密钥异常: %s", e)
+        raise SecretProtectionError(f"Windows DPAPI 密钥加密失败，为防止明文泄露已取消保存：{e}")
+    if not encrypted:
+        logging.error("DPAPI 加密配置密钥返回空结果，拒绝回退明文保存")
+        raise SecretProtectionError("Windows DPAPI 密钥加密失败，为防止明文泄露已取消保存（不会回退明文）。")
+    return _DPAPI_PREFIX + base64.b64encode(encrypted).decode("ascii")
 
 
 def _unprotect_secret(value):
@@ -635,12 +718,12 @@ def _unprotect_secret(value):
     return ""
 
 
-def load_settings():
-    """从本地 JSON 文件加载用户设置（自动兼容迁移历史配置文件与加密密钥）"""
+def _default_settings_dict():
     defaults = {
         "use_ai_translation": False,
         "use_ai_ocr": False,
         "ocr_enable_sea_langs": False,
+        "ocr_lang_mode": "auto",
         "ocr_target_lang": "",
         "translation_display_mode": "dialog",
         "ai_ocr_provider": "zhipu",
@@ -659,6 +742,7 @@ def load_settings():
         "openai_ocr_model": "gpt-4o-mini",
         "openai_trans_model": "gpt-4o-mini",
         "ai_custom_base_urls": {},
+        "ai_custom_api_keys": {},
         "hotkey_snip": "F1",
         "hotkey_ocr": "F2",
         "hotkey_pin": "F3",
@@ -692,6 +776,12 @@ def load_settings():
     }
     for _spec in TOOLBAR_TOOL_HOTKEY_SPECS:
         defaults[_spec[0]] = ""
+    return defaults
+
+
+def load_settings():
+    """从本地 JSON 文件加载用户设置（自动兼容迁移历史配置文件与加密密钥）"""
+    defaults = _default_settings_dict()
     try:
         cfg_file = SETTINGS_FILE
         if not os.path.exists(cfg_file):
@@ -706,32 +796,114 @@ def load_settings():
         if cfg_file and os.path.exists(cfg_file):
             with open(cfg_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-            defaults.update(data)
+            if isinstance(data, dict):
+                defaults.update(data)
     except Exception as e:
         logging.warning("加载设置文件失败: %s", e)
     for _sk in _SECRET_SETTINGS_KEYS:
         defaults[_sk] = _unprotect_secret(defaults.get(_sk, ""))
+    raw_custom_keys = defaults.get("ai_custom_api_keys")
+    if isinstance(raw_custom_keys, dict):
+        defaults["ai_custom_api_keys"] = {
+            str(k): _unprotect_secret(v) for k, v in raw_custom_keys.items() if str(k).strip()
+        }
+    else:
+        defaults["ai_custom_api_keys"] = {}
     return defaults
 
-def save_settings(settings_dict):
-    """将用户设置持久化到本地 JSON 文件（API Key 自动使用 Windows DPAPI 保护）"""
-    try:
-        existing = load_settings()
-        existing.update(settings_dict)
-        for _sk in _SECRET_SETTINGS_KEYS:
-            existing[_sk] = _protect_secret(existing.get(_sk, ""))
-        os.makedirs(os.path.dirname(os.path.abspath(SETTINGS_FILE)), exist_ok=True)
-        with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
-            json.dump(existing, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        logging.warning("保存设置文件失败: %s", e)
 
-def get_ai_provider_api_key(provider_id, settings=None):
-    """获取指定 AI 服务商的 API 密钥（优先配置项，其次环境变量）。"""
+def get_last_settings_save_error():
+    return _LAST_SETTINGS_SAVE_ERROR
+
+
+def save_settings(settings_dict):
+    """原子持久化用户设置到本地 JSON（DPAPI 加密失败时中止并保留原有效配置，绝不回退明文）。"""
+    global _LAST_SETTINGS_SAVE_ERROR
+    _LAST_SETTINGS_SAVE_ERROR = ""
+    try:
+        raw_existing = {}
+        if os.path.exists(SETTINGS_FILE):
+            try:
+                with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
+                    loaded = json.load(f)
+                if not isinstance(loaded, dict):
+                    raise ValueError("设置文件根节点不是 JSON 对象")
+                raw_existing = loaded
+            except Exception as read_err:
+                raise RuntimeError(f"读取现有配置文件失败，已取消写入以保留原配置：{read_err}")
+
+        merged = _default_settings_dict()
+        merged.update(raw_existing)
+
+        # 校验待写入的自定义 URL（若本次包含 ai_custom_base_urls）
+        if "ai_custom_base_urls" in settings_dict:
+            urls_val = settings_dict.get("ai_custom_base_urls") or {}
+            if not isinstance(urls_val, dict):
+                raise ValueError("自定义接口地址配置格式无效")
+            for _pid, _u in urls_val.items():
+                ok_u, res_u = validate_custom_api_url(_u)
+                if not ok_u:
+                    raise ValueError(res_u)
+
+        # 仅加密本次新增/修改或尚未加密的密钥，保留未触及的已有 dpapi: 密文
+        for k, v in (settings_dict or {}).items():
+            if k in _SECRET_SETTINGS_KEYS:
+                merged[k] = _protect_secret(v)
+            elif k == "ai_custom_api_keys":
+                prev_ck = raw_existing.get("ai_custom_api_keys")
+                out_ck = dict(prev_ck) if isinstance(prev_ck, dict) else {}
+                if isinstance(v, dict):
+                    for ck_pid, ck_val in v.items():
+                        s_val = str(ck_val or "").strip()
+                        if s_val:
+                            out_ck[str(ck_pid)] = _protect_secret(s_val)
+                        else:
+                            out_ck.pop(str(ck_pid), None)
+                merged["ai_custom_api_keys"] = out_ck
+            else:
+                merged[k] = v
+
+        # 确保任何残余明文密钥在写入前均经 DPAPI 加密（若加密失败立即抛出，不写盘）
+        for _sk in _SECRET_SETTINGS_KEYS:
+            val = str(merged.get(_sk, "") or "").strip()
+            merged[_sk] = _protect_secret(val) if val else ""
+        ck_map = merged.get("ai_custom_api_keys")
+        if isinstance(ck_map, dict):
+            encrypted_ck = {}
+            for ck_pid, ck_val in ck_map.items():
+                s_val = str(ck_val or "").strip()
+                if s_val:
+                    encrypted_ck[str(ck_pid)] = _protect_secret(s_val)
+            merged["ai_custom_api_keys"] = encrypted_ck
+        else:
+            merged["ai_custom_api_keys"] = {}
+
+        _atomic_write_json(SETTINGS_FILE, merged)
+        return True
+    except Exception as e:
+        _LAST_SETTINGS_SAVE_ERROR = str(e)
+        logging.error("保存设置文件失败: %s", e)
+        return False
+
+
+def get_ai_provider_api_key(provider_id, settings=None, custom_url=None):
+    """获取指定 AI 服务商的 API 密钥：自定义端点严格使用独立密钥，绝不复用官方密钥或环境变量。"""
     spec = AI_PROVIDER_SPECS.get(provider_id)
     if not spec:
         return ""
     cfg = settings if settings is not None else load_settings()
+    if custom_url is None:
+        custom_urls = cfg.get("ai_custom_base_urls") or {}
+        custom_url = str(custom_urls.get(provider_id, "") or "").strip() if isinstance(custom_urls, dict) else ""
+    else:
+        custom_url = str(custom_url or "").strip()
+
+    if custom_url:
+        custom_keys = cfg.get("ai_custom_api_keys") or {}
+        if isinstance(custom_keys, dict):
+            return str(custom_keys.get(provider_id, "") or "").strip()
+        return ""
+
     key = str(cfg.get(spec["key_setting"], "") or "").strip()
     if key:
         return key
@@ -816,22 +988,22 @@ if sys.platform == 'win32':
                 return [f[:-12] for f in os.listdir(tessdata) if f.endswith('.traineddata')]
             except Exception:
                 pass
-        return ['chi_sim', 'eng', 'tha', 'fil']
+        return ['chi_sim', 'eng', 'tha', 'vie', 'fil']
 
     pytesseract.pytesseract.get_languages = _silent_get_languages
     pytesseract.get_languages = _silent_get_languages
 
 def get_tesseract_languages():
-    """动态获取可用的 Tesseract 语言包，优先支持 chi_sim, eng, tha, fil"""
+    """动态获取可用的 Tesseract 语言包，优先支持 chi_sim, eng, tha, vie, fil"""
     try:
         langs = pytesseract.get_languages()
-        preferred = ['chi_sim', 'eng', 'tha', 'fil']
+        preferred = ['chi_sim', 'eng', 'tha', 'vie', 'fil']
         supported = [l for l in preferred if l in langs]
         if supported:
             return "+".join(supported)
     except Exception:
         pass
-    return "chi_sim+eng+tha+fil"
+    return "chi_sim+eng+tha+vie+fil"
 
 TESSERACT_LANGS = get_tesseract_languages()
 
@@ -978,16 +1150,13 @@ def _phys_rect_to_logical_qrect(phys_left, phys_top, phys_w, phys_h):
 
 
 def _logical_point_to_phys(lx, ly):
-    """将 Qt 逻辑全局坐标转换为 Windows 物理坐标。"""
+    """将 Qt 逻辑全局坐标精确转换为 Windows 物理坐标（支持多屏、混合 DPI、100% 副屏偏移与负坐标）。"""
     try:
         pt = QPoint(int(lx), int(ly))
         screen = QApplication.screenAt(pt) or QApplication.primaryScreen()
         if screen is not None:
             dpr = float(screen.devicePixelRatio() or 1.0)
-            if dpr == 1.0:
-                return int(lx), int(ly)
             sg = screen.geometry()
-            # 枚举当前屏幕对应的物理监视器范围
             _MONITORENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE, wintypes.HDC, ctypes.POINTER(_RECT), wintypes.LPARAM)
             matched_rc = []
 
@@ -1006,10 +1175,113 @@ def _logical_point_to_phys(lx, ly):
                     mr.left + int(round((lx - sg.x()) * dpr)),
                     mr.top + int(round((ly - sg.y()) * dpr)),
                 )
+            if dpr == 1.0:
+                return int(lx), int(ly)
             return int(round(lx * dpr)), int(round(ly * dpr))
     except Exception:
         pass
     return int(lx), int(ly)
+
+
+def _logical_rect_to_phys(rect):
+    """将 Qt 逻辑全局矩形换算为 Windows 物理像素 (x, y, w, h)，兼容跨屏、混合 DPI 与负坐标。"""
+    r = rect.normalized()
+    lx0, ly0 = r.left(), r.top()
+    lx1, ly1 = r.left() + r.width(), r.top() + r.height()
+    px0, py0 = _logical_point_to_phys(lx0, ly0)
+    # 若起点与终点在同一屏幕内，按该屏 DPR 换算尺寸避免边界 +1 落在相邻屏产生跳变
+    s0 = QApplication.screenAt(QPoint(lx0, ly0))
+    s1 = QApplication.screenAt(QPoint(max(lx0, lx1 - 1), max(ly0, ly1 - 1)))
+    if s0 is not None and s1 is not None and s0 == s1:
+        dpr = float(s0.devicePixelRatio() or 1.0)
+        return px0, py0, max(1, int(round(r.width() * dpr))), max(1, int(round(r.height() * dpr)))
+    px1, py1 = _logical_point_to_phys(max(lx0, lx1 - 1), max(ly0, ly1 - 1))
+    end_dpr = float(s1.devicePixelRatio() or 1.0) if s1 is not None else 1.0
+    pw = max(1, (px1 - px0) + max(1, int(round(end_dpr))))
+    ph = max(1, (py1 - py0) + max(1, int(round(end_dpr))))
+    return px0, py0, pw, ph
+
+
+def _virtual_desktop_geometry():
+    """获取所有显示器的逻辑虚拟桌面包围盒（支持副屏与负坐标原点）。"""
+    screens = QApplication.screens() or []
+    if not screens:
+        prim = QApplication.primaryScreen()
+        return prim.geometry() if prim else QRect(0, 0, 1920, 1080)
+    vgeom = QRect(screens[0].geometry())
+    for s in screens[1:]:
+        vgeom = vgeom.united(s.geometry())
+    return vgeom
+
+
+def _capture_virtual_desktop_pixmap():
+    """抓取覆盖全部显示器的虚拟桌面截图，返回 (pixmap, virtual_logical_rect)，正确设置 devicePixelRatio。"""
+    screens = QApplication.screens() or []
+    vgeom = _virtual_desktop_geometry()
+    if len(screens) <= 1:
+        screen = screens[0] if screens else QApplication.primaryScreen()
+        pm = screen.grabWindow(0) if screen else QPixmap()
+        if screen and pm and not pm.isNull():
+            dpr = float(screen.devicePixelRatio() or 1.0)
+            if pm.width() > 0 and vgeom.width() > 0:
+                actual_dpr = pm.width() / float(vgeom.width())
+                if abs(actual_dpr - dpr) < 0.08:
+                    pm.setDevicePixelRatio(dpr)
+                elif actual_dpr > 1.05:
+                    pm.setDevicePixelRatio(actual_dpr)
+        return pm, vgeom
+
+    max_dpr = max(float(s.devicePixelRatio() or 1.0) for s in screens)
+    canvas = QPixmap(
+        max(1, int(round(vgeom.width() * max_dpr))),
+        max(1, int(round(vgeom.height() * max_dpr))),
+    )
+    canvas.setDevicePixelRatio(max_dpr)
+    canvas.fill(Qt.black)
+    painter = QPainter(canvas)
+    painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    for s in screens:
+        sg = s.geometry()
+        try:
+            spm = s.grabWindow(0)
+            if spm and not spm.isNull():
+                target = QRect(sg.x() - vgeom.x(), sg.y() - vgeom.y(), sg.width(), sg.height())
+                painter.drawPixmap(target, spm)
+        except Exception as e:
+            logging.warning("抓取显示器 %s 失败: %s", s.name(), e)
+    painter.end()
+    return canvas, vgeom
+
+
+def _pixmap_copy_logical(pixmap, logical_rect):
+    """按逻辑矩形从带 DPR 的 QPixmap 中精确裁出对应物理像素区域（导出图保留真实高分屏清晰度）。"""
+    if pixmap is None or pixmap.isNull() or logical_rect is None or logical_rect.isNull():
+        return QPixmap()
+    dpr = float(pixmap.devicePixelRatio() or 1.0)
+    r = logical_rect.normalized()
+    if abs(dpr - 1.0) < 1e-4:
+        clipped = r.intersected(pixmap.rect())
+        return pixmap.copy(clipped) if not clipped.isEmpty() else QPixmap()
+    x0 = int(round(r.left() * dpr))
+    y0 = int(round(r.top() * dpr))
+    x1 = int(round((r.left() + r.width()) * dpr))
+    y1 = int(round((r.top() + r.height()) * dpr))
+    phys = QRect(x0, y0, max(1, x1 - x0), max(1, y1 - y0)).intersected(pixmap.rect())
+    if phys.isEmpty():
+        return QPixmap()
+    out = pixmap.copy(phys)
+    out.setDevicePixelRatio(1.0)
+    return out
+
+
+def _pixmap_pixel_at_logical(image, pixmap, logical_pos):
+    """按逻辑坐标在带 DPR 的原图 QImage 中精确取色。"""
+    if image is None or image.isNull():
+        return QColor(0, 0, 0)
+    dpr = float(pixmap.devicePixelRatio() or 1.0) if (pixmap is not None and not pixmap.isNull()) else 1.0
+    px = max(0, min(int(round(logical_pos.x() * dpr)), image.width() - 1))
+    py = max(0, min(int(round(logical_pos.y() * dpr)), image.height() - 1))
+    return image.pixelColor(px, py)
 
 
 _NONMODAL_DIALOGS = []
@@ -2703,6 +2975,7 @@ SUPPORTED_LANGUAGES = [
     ("en", "🇬🇧 英语 (English)"),
     ("tl", "🇵🇭 菲律宾语 (Filipino)"),
     ("th", "🇹🇭 泰语 (Thai)"),
+    ("vi", "🇻🇳 越南语 (Vietnamese)"),
 ]
 
 LANG_NAME_MAP = {
@@ -2713,21 +2986,29 @@ LANG_NAME_MAP = {
     "tl": "菲律宾语",
     "fil": "菲律宾语",
     "th": "泰语",
+    "vi": "越南语",
+    "vie": "越南语",
 }
+
+
+class TranslationAuthError(RuntimeError):
+    """HTTP 401/403 鉴权失败（禁止拆分为多次重试）。"""
+    pass
+
 
 def resolve_ocr_target_lang(text=""):
     """智能判断默认目标语言：中英混排或有明显外文正文时优先译中文，避免误把英文对话反向译英。"""
     t = text or ""
     cjk_chars = len(re.findall(r'[\u4e00-\u9fff]', t))
-    non_cjk = len(re.findall(r'[A-Za-z\u00C0-\u024F\u0E00-\u0E7F\u3040-\u30ff\uac00-\ud7af]', t))
+    non_cjk = len(re.findall(r'[A-Za-z\u00C0-\u024F\u1EA0-\u1EF9\u0E00-\u0E7F\u3040-\u30ff\uac00-\ud7af]', t))
     natural = "en" if (cjk_chars > 0 and cjk_chars * 3.0 >= non_cjk * 1.4 and non_cjk < 30) else "zh-CN"
 
     saved = str(load_settings().get("ocr_target_lang", "") or "").strip()
     valid_codes = {code for code, _label in SUPPORTED_LANGUAGES}
     if saved not in valid_codes:
         return natural
-    # 东南亚小语种（菲/泰）显式偏好保留；中/英切换若与当前截图语种冲突则自动自适应翻转
-    if saved in ("tl", "th"):
+    # 东南亚小语种（菲/泰/越）显式偏好保留；中/英切换若与当前截图语种冲突则自动自适应翻转
+    if saved in ("tl", "th", "vi"):
         return saved
     if saved == "en" and non_cjk >= 18 and cjk_chars * 3.0 < non_cjk:
         return "zh-CN"
@@ -2735,13 +3016,16 @@ def resolve_ocr_target_lang(text=""):
         return "en"
     return saved
 
-def translate_single_chunk(text, target_lang, source_lang='auto', timeout=6):
-    """单段落文本在线翻译：主通道 Chrome 接口，备用通道 MyMemory"""
+def translate_single_chunk(text, target_lang, source_lang='auto', timeout=6, allow_fallback=False, is_cancelled_fn=None):
+    """单段落文本在线翻译：默认仅走主通道，失败时不自动把同一文本转给另一家服务商。"""
+    if is_cancelled_fn and is_cancelled_fn():
+        return "", source_lang
     if not text or not text.strip():
         return "", source_lang
     text = text.strip()
 
-    # 1. 优先使用 Google Translate dict-chrome-ex 接口
+    # 1. 主通道：Google Translate dict-chrome-ex 接口
+    primary_err = None
     try:
         url = (
             f"https://translate.googleapis.com/translate_a/single?client=dict-chrome-ex"
@@ -2768,9 +3052,16 @@ def translate_single_chunk(text, target_lang, source_lang='auto', timeout=6):
                     return text, detected_src
                 return result, detected_src
     except Exception as e:
-        logging.warning("Google 翻译通道请求失败: %s，尝试备用通道", e)
+        primary_err = e
+        logging.warning("在线翻译主通道请求失败: %s", e)
 
-    # 2. 备用通道：MyMemory API
+    if not allow_fallback:
+        raise RuntimeError(f"在线翻译请求失败（未自动转交第三方备用通道）：{primary_err or '返回为空'}")
+
+    if is_cancelled_fn and is_cancelled_fn():
+        return "", source_lang
+
+    # 2. 仅当调用方显式允许时才走备用通道：MyMemory API
     try:
         src_pair = "autodetect" if source_lang == 'auto' else source_lang
         tgt_pair = "zh-CN" if target_lang == 'zh-CN' else target_lang
@@ -2835,26 +3126,44 @@ def _looks_like_target(text, target_lang):
     return False
 
 
-def translate_text(text, target_lang, source_lang='auto'):
-    """多段落/超长文本翻译处理"""
+def translate_text(text, target_lang, source_lang='auto', is_cancelled_fn=None):
+    """按段落翻译处理（优先按空行分段，超长段再按行切分，支持取消信号）。"""
+    if is_cancelled_fn and is_cancelled_fn():
+        return "", source_lang
     if not text or not text.strip():
         return "", source_lang
     text = text.strip()
     if len(text) <= 1500:
-        return translate_single_chunk(text, target_lang, source_lang)
+        return translate_single_chunk(text, target_lang, source_lang, is_cancelled_fn=is_cancelled_fn)
 
-    paragraphs = text.split('\n')
+    paragraphs = text.split('\n\n')
     results = []
     detected_final = source_lang
-    for p in paragraphs:
-        if not p.strip():
+    for para in paragraphs:
+        if is_cancelled_fn and is_cancelled_fn():
+            return "", detected_final
+        if not para.strip():
             results.append("")
             continue
-        res, det = translate_single_chunk(p, target_lang, source_lang)
-        results.append(res)
-        if detected_final == 'auto' and det != 'auto':
-            detected_final = det
-    return "\n".join(results), detected_final
+        if len(para) <= 1500:
+            res, det = translate_single_chunk(para, target_lang, source_lang, is_cancelled_fn=is_cancelled_fn)
+            results.append(res)
+            if detected_final == 'auto' and det != 'auto':
+                detected_final = det
+        else:
+            sub_res = []
+            for ln in para.split('\n'):
+                if is_cancelled_fn and is_cancelled_fn():
+                    return "", detected_final
+                if not ln.strip():
+                    sub_res.append("")
+                    continue
+                res, det = translate_single_chunk(ln, target_lang, source_lang, is_cancelled_fn=is_cancelled_fn)
+                sub_res.append(res)
+                if detected_final == 'auto' and det != 'auto':
+                    detected_final = det
+            results.append("\n".join(sub_res))
+    return "\n\n".join(results), detected_final
 
 # ==========================================
 # AI 翻译 (火山引擎方舟豆包大模型 API)
@@ -2864,6 +3173,7 @@ _AI_LANG_NAMES = {
     "en": "English",
     "tl": "Filipino (Tagalog)",
     "th": "Thai (ภาษาไทย)",
+    "vi": "Vietnamese (Tiếng Việt)",
 }
 
 def _clean_ai_output(choice_dict):
@@ -2888,12 +3198,16 @@ def _clean_ai_output(choice_dict):
     return ""
 
 def _resolve_chat_endpoint(provider_id, custom_url="", for_ocr_layout=False):
-    """解析 AI 接口地址：留空走官方默认，若填自定义 Base URL 则自动补全 /chat/completions。"""
+    """解析 AI 接口地址：留空走官方默认；自定义地址必须通过 HTTPS/本机白名单校验。"""
     spec = AI_PROVIDER_SPECS[provider_id]
     default_url = spec.get("ocr_layout_url") if for_ocr_layout else spec["api_url"]
     url = str(custom_url or "").strip()
     if not url:
         return default_url
+    ok, res = validate_custom_api_url(url)
+    if not ok:
+        raise RuntimeError(res)
+    url = res
     low = url.lower().rstrip("/")
     if for_ocr_layout:
         return url.rstrip("/") if low.endswith("/layout_parsing") else url.rstrip("/") + "/layout_parsing"
@@ -2914,9 +3228,20 @@ def _call_ai_chat(messages, provider_id=None, model=None, timeout=25, max_tokens
     spec = AI_PROVIDER_SPECS[pid]
     provider_name = spec["name"]
 
-    api_key = get_ai_provider_api_key(pid, settings)
+    custom_urls = settings.get("ai_custom_base_urls") or {}
+    custom_url = str(custom_urls.get(pid, "") or "").strip() if isinstance(custom_urls, dict) else ""
+    endpoint = _resolve_chat_endpoint(pid, custom_url)
+    endpoint_host = urllib.parse.urlparse(endpoint).hostname or ""
+
+    api_key = get_ai_provider_api_key(pid, settings, custom_url=custom_url)
     if not api_key:
-        raise RuntimeError(f"未检测到 {provider_name} API 密钥，请在系统设置 → AI 大模型服务中配置。")
+        if custom_url:
+            if not is_loopback_host(endpoint_host):
+                raise RuntimeError(
+                    f"已为 {provider_name} 配置自定义接口地址，请在系统设置中填写该自定义端点专用的 API Key（不会自动复用官方或环境变量密钥）。"
+                )
+        else:
+            raise RuntimeError(f"未检测到 {provider_name} API 密钥，请在系统设置 → AI 大模型服务中配置。")
 
     if model is not None:
         model_name = str(model).strip()
@@ -2924,9 +3249,6 @@ def _call_ai_chat(messages, provider_id=None, model=None, timeout=25, max_tokens
         model_name = str(settings.get(spec["trans_model_setting"], "") or "").strip() or spec["default_trans_model"]
     if not model_name:
         raise RuntimeError(f"请先在系统设置中填写 {provider_name} 的模型名称或推理接入点 ID。")
-
-    custom_urls = settings.get("ai_custom_base_urls") or {}
-    endpoint = _resolve_chat_endpoint(pid, custom_urls.get(pid, ""))
 
     base_payload = {
         "model": model_name,
@@ -2937,7 +3259,12 @@ def _call_ai_chat(messages, provider_id=None, model=None, timeout=25, max_tokens
     if spec.get("supports_thinking_disable"):
         base_payload["thinking"] = {"type": "disabled"}
 
-    auth_header = api_key if api_key.startswith("Bearer ") else f"Bearer {api_key}"
+    req_headers = {
+        "Content-Type": "application/json",
+        "User-Agent": f"Capture/{APP_VERSION}",
+    }
+    if api_key:
+        req_headers["Authorization"] = api_key if api_key.startswith("Bearer ") else f"Bearer {api_key}"
     try_modes = ("with_thinking", "fallback_standard") if spec.get("supports_thinking_disable") else ("standard",)
 
     for try_mode in try_modes:
@@ -2950,11 +3277,7 @@ def _call_ai_chat(messages, provider_id=None, model=None, timeout=25, max_tokens
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(payload_dict).encode('utf-8'),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": auth_header,
-                "User-Agent": f"Capture/{APP_VERSION}",
-            },
+            headers=dict(req_headers),
             method="POST",
         )
         try:
@@ -2966,7 +3289,7 @@ def _call_ai_chat(messages, provider_id=None, model=None, timeout=25, max_tokens
             body = e.read().decode('utf-8', errors='replace') if e.fp else ''
             logging.warning("%s 请求失败 (HTTP %s): %s", provider_name, e.code, body[:180])
             if e.code in (401, 403):
-                raise RuntimeError(f"{provider_name} API 密钥无效或无权限 (HTTP {e.code})，请在系统设置中检查密钥配置。")
+                raise TranslationAuthError(f"{provider_name} API 密钥无效或无权限 (HTTP {e.code})，请在系统设置中检查密钥配置。")
             if e.code == 400 and try_mode == "with_thinking" and "thinking" in body.lower():
                 continue
             api_msg = ""
@@ -3122,7 +3445,7 @@ class TranslationWorker(_ManagedQThread):
             if self.use_ai:
                 res, det = ai_translate_text(self.text, self.target_lang, self.source_lang, is_cancelled_fn=lambda: self._is_cancelled)
             else:
-                res, det = translate_text(self.text, self.target_lang, self.source_lang)
+                res, det = translate_text(self.text, self.target_lang, self.source_lang, is_cancelled_fn=lambda: self._is_cancelled)
 
             if not self._is_cancelled:
                 self.translation_done.emit(res, det)
@@ -3137,7 +3460,7 @@ class TranslationWorker(_ManagedQThread):
 
 class OcrResultDialog(QDialog):
     def __init__(self, text, parent=None, prefill_translation=None, target_lang=None, prefill_error="",
-                 detected_codes=None, ocr_doc=None, source_image=None, ocr_warning=""):
+                 detected_codes=None, ocr_doc=None, source_image=None, ocr_warning="", auto_translate=False):
         super().__init__(parent)
         self.setWindowTitle("文字识别与翻译 (OCR & Translation)")
         self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
@@ -3146,7 +3469,10 @@ class OcrResultDialog(QDialog):
 
         self.current_worker = None
         self._reocr_worker = None
+        self._trans_gen = 0
+        self._reocr_gen = 0
         self._dialog_closed = False
+        self._translation_requested = bool(prefill_translation is not None or auto_translate)
         self.detected_lang = "auto"
         self.prefill_translation = prefill_translation
         self.prefill_error = prefill_error
@@ -3184,8 +3510,12 @@ class OcrResultDialog(QDialog):
         elif (text or "").strip():
             if self.ocr_warning:
                 self._set_status(self.ocr_warning, "warn")
-            # 普通识别入口：弹窗打开后立即发起初次自动翻译
-            QTimer.singleShot(80, self.trigger_translation)
+            if auto_translate:
+                QTimer.singleShot(80, self.trigger_translation)
+            else:
+                if not self.ocr_warning:
+                    self._set_status("本地识别完成 · 点击「立即翻译」可联网翻译", "ok")
+                self.target_edit.setPlaceholderText("纯本地取字不会自动联网。如需翻译，请点击右上角「立即翻译」。")
         else:
             self._set_status(self.ocr_warning or "已解码二维码/条码", "warn" if self.ocr_warning else "ok")
 
@@ -3548,20 +3878,23 @@ class OcrResultDialog(QDialog):
     def _on_source_text_changed(self):
         text = self.source_edit.toPlainText().strip()
         self.lbl_char_count.setText(f"{len(text)} 字符")
-        self.debounce_timer.start(800)
+        if self._translation_requested:
+            self.debounce_timer.start(800)
 
     def _on_mode_changed(self):
-        """翻译模式切换时保存设置并自动重新翻译"""
+        """翻译模式切换时保存设置，仅在用户已发起翻译后自动重新翻译"""
         use_ai = self.combo_mode.currentData() == "ai"
         save_settings({"use_ai_translation": use_ai})
-        self.trigger_translation()
+        if self._translation_requested:
+            self.trigger_translation()
 
     def _on_target_changed(self):
-        """目标语言修改后持久化记忆，后续所有 OCR 入口默认沿用"""
+        """目标语言修改后持久化记忆；若用户已发起翻译则按新语言重译"""
         code = self.combo_target.currentData()
         if code:
             save_settings({"ocr_target_lang": code})
-        self.trigger_translation()
+        if self._translation_requested:
+            self.trigger_translation()
 
     def _on_ocr_mode_changed(self):
         """识别模式切换时保存设置，若持有原图则立即用新引擎重新识别"""
@@ -3581,11 +3914,21 @@ class OcrResultDialog(QDialog):
         self.combo_ocr_mode.setEnabled(False)
         self._set_status("AI 正在重新识别..." if use_ai_ocr else "正在重新识别...", "info")
 
+        if self._reocr_worker is not None:
+            try:
+                self._reocr_worker.cancel()
+                self._reocr_worker.ocr_done.disconnect()
+            except Exception:
+                pass
+            self._reocr_worker = None
+
+        self._reocr_gen += 1
+        gen = self._reocr_gen
         worker = OcrWorker(self.source_image, use_ai=use_ai_ocr)
         self._reocr_worker = worker
 
-        def _on_done(new_text, _w=worker):
-            if self._dialog_closed or self._reocr_worker is not _w:
+        def _on_done(new_text, _w=worker, _g=gen):
+            if self._dialog_closed or self._reocr_worker is not _w or _g != self._reocr_gen:
                 return
             self._reocr_worker = None
             self.btn_reocr.setEnabled(True)
@@ -3603,9 +3946,12 @@ class OcrResultDialog(QDialog):
             self.source_edit.blockSignals(False)
             self.lbl_char_count.setText(f"{len(clean)} 字符")
             if clean:
-                self.trigger_translation()
+                if self._translation_requested:
+                    self.trigger_translation()
                 if warn:
                     self._set_status(warn, "warn")
+                elif not self._translation_requested:
+                    self._set_status("重新识别完成 · 点击「立即翻译」可联网翻译", "ok")
             else:
                 self.target_edit.clear()
                 self._set_status(warn or "未识别到文字", "warn")
@@ -3615,15 +3961,24 @@ class OcrResultDialog(QDialog):
 
     def _cleanup_on_close(self):
         self._dialog_closed = True
+        self._trans_gen += 1
+        self._reocr_gen += 1
         self.debounce_timer.stop()
-        if self.current_worker and self.current_worker.isRunning():
+        if self.current_worker is not None:
             try:
                 self.current_worker.cancel()
                 self.current_worker.translation_done.disconnect()
                 self.current_worker.error.disconnect()
             except Exception:
                 pass
-        self._reocr_worker = None
+            self.current_worker = None
+        if self._reocr_worker is not None:
+            try:
+                self._reocr_worker.cancel()
+                self._reocr_worker.ocr_done.disconnect()
+            except Exception:
+                pass
+            self._reocr_worker = None
 
     def done(self, r):
         self._cleanup_on_close()
@@ -3634,6 +3989,9 @@ class OcrResultDialog(QDialog):
         super().closeEvent(event)
 
     def trigger_translation(self):
+        if self._dialog_closed:
+            return
+        self._translation_requested = True
         text = self.source_edit.toPlainText().strip()
         if not text:
             self.target_edit.clear()
@@ -3646,20 +4004,31 @@ class OcrResultDialog(QDialog):
         self._set_status("AI 正在翻译..." if use_ai else "正在翻译...", "info")
         self.btn_translate.setEnabled(False)
 
-        if self.current_worker and self.current_worker.isRunning():
+        if self.current_worker is not None:
             try:
                 self.current_worker.cancel()
                 self.current_worker.translation_done.disconnect()
                 self.current_worker.error.disconnect()
             except Exception:
                 pass
+            self.current_worker = None
 
-        self.current_worker = TranslationWorker(text, target_lang, use_ai=use_ai)
-        self.current_worker.translation_done.connect(self._on_translation_finished)
-        self.current_worker.error.connect(self._on_translation_error)
-        self.current_worker.start()
+        self._trans_gen += 1
+        gen = self._trans_gen
+        worker = TranslationWorker(text, target_lang, use_ai=use_ai)
+        self.current_worker = worker
+        worker.translation_done.connect(lambda res, src, _w=worker, _g=gen: self._on_translation_finished(res, src, _w, _g))
+        worker.error.connect(lambda err, _w=worker, _g=gen: self._on_translation_error(err, _w, _g))
+        worker.start()
 
-    def _on_translation_finished(self, result, detected_src):
+    def _on_translation_finished(self, result, detected_src, worker=None, gen=None):
+        if self._dialog_closed:
+            return
+        if worker is not None and worker is not self.current_worker:
+            return
+        if gen is not None and gen != self._trans_gen:
+            return
+        self.current_worker = None
         self.btn_translate.setEnabled(True)
         self.target_edit.setPlainText(result)
         use_ai = self.combo_mode.currentData() == "ai"
@@ -3672,7 +4041,14 @@ class OcrResultDialog(QDialog):
         lang_name = LANG_NAME_MAP.get(detected_src, detected_src)
         self.lbl_src_detected.setText(f"源语言: {lang_name}")
 
-    def _on_translation_error(self, err):
+    def _on_translation_error(self, err, worker=None, gen=None):
+        if self._dialog_closed:
+            return
+        if worker is not None and worker is not self.current_worker:
+            return
+        if gen is not None and gen != self._trans_gen:
+            return
+        self.current_worker = None
         self.btn_translate.setEnabled(True)
         use_ai = self.combo_mode.currentData() == "ai"
         self._set_status("AI 翻译失败" if use_ai else "翻译失败", "err")
@@ -3827,25 +4203,31 @@ def ai_ocr_recognize(image: QImage, timeout=30):
             temperature=0.1,
         )
 
-    api_key = get_ai_provider_api_key("zhipu", settings)
-    if not api_key:
-        raise RuntimeError("未检测到智谱 API 密钥，请在系统设置 → AI 大模型服务中配置。")
-
     endpoint = _resolve_chat_endpoint("zhipu", custom_url, for_ocr_layout=True)
+    endpoint_host = urllib.parse.urlparse(endpoint).hostname or ""
+    api_key = get_ai_provider_api_key("zhipu", settings, custom_url=custom_url)
+    if not api_key:
+        if custom_url:
+            if not is_loopback_host(endpoint_host):
+                raise RuntimeError("已为智谱 GLM-OCR 配置自定义地址，请填写该自定义端点专用的 API Key（不会自动复用官方或环境变量密钥）。")
+        else:
+            raise RuntimeError("未检测到智谱 API 密钥，请在系统设置 → AI 大模型服务中配置。")
+
     payload = json.dumps({
         "model": model_name,
         "file": data_uri
     }).encode('utf-8')
 
-    auth_header = api_key if api_key.startswith("Bearer ") else f"Bearer {api_key}"
+    req_headers = {
+        "Content-Type": "application/json",
+        "User-Agent": f"Capture/{APP_VERSION}",
+    }
+    if api_key:
+        req_headers["Authorization"] = api_key if api_key.startswith("Bearer ") else f"Bearer {api_key}"
     req = urllib.request.Request(
         endpoint,
         data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": auth_header,
-            "User-Agent": f"Capture/{APP_VERSION}",
-        },
+        headers=req_headers,
         method="POST"
     )
 
@@ -4071,14 +4453,17 @@ def extract_table_tsv(doc=None, fallback_text=""):
 
 
 class OcrRow:
-    """一行文字：包含整行文本、包围盒，以及逐字符的近似矩形。"""
+    """一行文字：包含整行文本、包围盒、词框列表，以及逐字符矩形（区分真实字符框与近似框）。"""
 
-    __slots__ = ("text", "rect", "char_rects")
+    __slots__ = ("text", "rect", "char_rects", "word_spans", "has_exact_char_rects", "_tess_char_checked")
 
-    def __init__(self, text, rect, char_rects):
+    def __init__(self, text, rect, char_rects, word_spans=None, exact_chars=False):
         self.text = text
         self.rect = rect
         self.char_rects = char_rects
+        self.word_spans = list(word_spans) if word_spans else []
+        self.has_exact_char_rects = bool(exact_chars)
+        self._tess_char_checked = bool(exact_chars)
 
 
 class OcrDoc:
@@ -4093,6 +4478,44 @@ class OcrDoc:
 
     def is_empty(self):
         return not self.rows or not self.text.strip()
+
+
+def _is_combining_mark(ch):
+    """判断字符是否为组合音标/声调/元音附标（避免划词割开泰语、越南语等组合音标）。"""
+    if not ch:
+        return False
+    cat = unicodedata.category(ch)
+    if cat in ("Mn", "Mc", "Me"):
+        return True
+    o = ord(ch)
+    # 泰语上下元音与声调符号 + 组合变音符号区段
+    return (
+        o == 0x0E31
+        or (0x0E34 <= o <= 0x0E3A)
+        or (0x0E47 <= o <= 0x0E4E)
+        or (0x0300 <= o <= 0x036F)
+    )
+
+
+def _split_grapheme_clusters(text):
+    """将文本按字素簇切分为半开区间 [(start, end), ...]，确保组合音标不与基字符拆开。"""
+    if not text:
+        return []
+    clusters = []
+    n = len(text)
+    i = 0
+    while i < n:
+        start = i
+        i += 1
+        while i < n:
+            if _is_combining_mark(text[i]):
+                i += 1
+            elif text[i] == "\u200d" and i + 1 < n:
+                i += 2
+            else:
+                break
+        clusters.append((start, i))
+    return clusters
 
 
 def _ocr_item_bbox(points):
@@ -4112,9 +4535,9 @@ def _ocr_item_bbox(points):
 
 
 def _char_visual_weight(ch):
-    """按字符视觉宽度估算权重，避免中英混排时等分字符框发生横向漂移。"""
-    if not ch:
-        return 1.0
+    """按字符视觉宽度估算权重（组合音标权重 0，与其基字符共享框宽）。"""
+    if not ch or _is_combining_mark(ch):
+        return 0.0
     o = ord(ch)
     if (0x4E00 <= o <= 0x9FFF) or (0x3000 <= o <= 0x30FF) or (0xFF00 <= o <= 0xFFEF) or (0xAC00 <= o <= 0xD7AF):
         return 2.0
@@ -4126,19 +4549,22 @@ def _char_visual_weight(ch):
 
 
 def _estimate_char_rects(rect, text):
-    """按字符视觉权重为文本块估算逐字符包围盒（保证 len == len(text)）。"""
+    """按字素簇与视觉权重生成近似渲染框（组合音标共享基字符矩形，保证 len == len(text)）。"""
     if not text:
         return []
-    weights = [_char_visual_weight(ch) for ch in text]
-    total_w = sum(weights) or float(len(text))
-    rects = []
+    clusters = _split_grapheme_clusters(text)
+    weights = [max(0.25, sum(_char_visual_weight(text[k]) for k in range(s, e))) for s, e in clusters]
+    total_w = sum(weights) or float(len(clusters))
+    rects = [QRect(rect) for _ in range(len(text))]
     cur_x = float(rect.left())
     span_w = float(max(1, rect.width()))
-    for idx, w in enumerate(weights):
+    for idx, ((s, e), w) in enumerate(zip(clusters, weights)):
         cw = span_w * (w / total_w)
         x0 = int(round(cur_x))
-        x1 = rect.right() + 1 if idx == len(weights) - 1 else int(round(cur_x + cw))
-        rects.append(QRect(x0, rect.top(), max(1, x1 - x0), rect.height()))
+        x1 = rect.right() + 1 if idx == len(clusters) - 1 else int(round(cur_x + cw))
+        cr = QRect(x0, rect.top(), max(1, x1 - x0), rect.height())
+        for k in range(s, e):
+            rects[k] = QRect(cr)
         cur_x += cw
     return rects
 
@@ -4246,6 +4672,7 @@ def build_ocr_doc(rapid_lines, image_size):
         for cluster in clusters:
             parts = []
             char_rects = []
+            row_word_spans = []
             prev_rect = None
             prev_text = ""
             for rect, text, _score, word_spans in cluster:
@@ -4260,14 +4687,18 @@ def build_ocr_doc(rapid_lines, image_size):
                                                gap_right - gap_left, max(prev_rect.height(), rect.height()))
                         else:
                             space_rect = QRect(rect.left() - 2, rect.top(), 2, rect.height())
+                        sp_start = len(parts)
                         parts.append(" ")
                         char_rects.append(space_rect)
+                        row_word_spans.append((sp_start, sp_start + 1, space_rect))
 
                 used_spans = False
                 if word_spans:
                     span_parts = []
                     span_rects = []
+                    span_words = []
                     prev_w_rect = None
+                    base_offset = len(parts)
                     for w_rect, w_txt in word_spans:
                         wt = str(w_txt or "").strip()
                         if not wt or w_rect is None:
@@ -4275,46 +4706,245 @@ def build_ocr_doc(rapid_lines, image_size):
                         if span_parts and (span_parts[-1].isascii() or wt[0].isascii()):
                             sp_left = (prev_w_rect.right() + 1) if prev_w_rect is not None else w_rect.left() - 2
                             sp_w = max(2, w_rect.left() - sp_left)
+                            sp_r = QRect(sp_left, w_rect.top(), sp_w, w_rect.height())
+                            sp_s = base_offset + len(span_parts)
                             span_parts.append(" ")
-                            span_rects.append(QRect(sp_left, w_rect.top(), sp_w, w_rect.height()))
+                            span_rects.append(sp_r)
+                            span_words.append((sp_s, sp_s + 1, sp_r))
+                        w_s = base_offset + len(span_parts)
                         span_parts.extend(wt)
                         span_rects.extend(_estimate_char_rects(w_rect, wt))
+                        span_words.append((w_s, w_s + len(wt), QRect(w_rect)))
                         prev_w_rect = w_rect
                     if "".join(span_parts).strip() == text and len(span_rects) == len(text):
                         parts.extend(text)
                         char_rects.extend(span_rects)
+                        row_word_spans.extend(span_words)
                         used_spans = True
 
                 if not used_spans:
+                    seg_start = len(parts)
                     parts.extend(text)
                     char_rects.extend(_estimate_char_rects(rect, text))
+                    row_word_spans.append((seg_start, seg_start + len(text), QRect(rect)))
                 prev_rect = rect
                 prev_text = text
 
-            row_text = "".join(parts).strip()
+            raw_joined = "".join(parts)
+            lead_trim = len(raw_joined) - len(raw_joined.lstrip())
+            row_text = raw_joined.strip()
             if not row_text:
                 continue
+            end_trim = lead_trim + len(row_text)
+            trimmed_rects = char_rects[lead_trim:end_trim]
+            trimmed_spans = []
+            for ws, we, wr in row_word_spans:
+                ns = max(0, ws - lead_trim)
+                ne = min(len(row_text), we - lead_trim)
+                if ns < ne:
+                    trimmed_spans.append((ns, ne, wr))
             cluster_rect = QRect(cluster[0][0])
             for item in cluster[1:]:
                 cluster_rect = cluster_rect.united(item[0])
-            rows.append(OcrRow(row_text, cluster_rect, char_rects))
+            rows.append(OcrRow(row_text, cluster_rect, trimmed_rects, word_spans=trimmed_spans, exact_chars=False))
 
     if not rows:
         return None
     return OcrDoc(rows, image_size)
 
 
-def ocr_doc_char_at(doc, lx, ly):
-    """在图像坐标系中定位光标所在字符索引 (row_idx, char_idx)。"""
+def ocr_doc_widget_rect(char_rect, sx, sy, ox=0.0, oy=0.0):
+    """将 OCR 图像坐标矩形精确映射到控件显示坐标（放大缩小不漂移、不截断右边界）。"""
+    x0 = int(round(ox + char_rect.left() * sx))
+    y0 = int(round(oy + char_rect.top() * sy))
+    x1 = int(round(ox + (char_rect.right() + 1) * sx))
+    y1 = int(round(oy + (char_rect.bottom() + 1) * sy))
+    return QRect(x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+
+
+def _resolve_ocr_tesseract_lang(settings=None):
+    """按用户设置解析本地 Tesseract 识别语言（支持显式泰语/越南语/菲律宾语/东南亚扩展）。"""
+    cfg = settings if settings is not None else load_settings()
+    mode = str(cfg.get("ocr_lang_mode", "auto") or "auto").strip().lower()
+    available = set(TESSERACT_LANGS.split("+"))
+    if mode in ("tha", "vie", "fil"):
+        langs = [mode]
+        if "eng" in available:
+            langs.append("eng")
+        return "+".join(langs), True
+    if mode == "sea" or bool(cfg.get("ocr_enable_sea_langs", False)):
+        return TESSERACT_LANGS, True
+    return AUTO_OCR_LANGS, False
+
+
+def refine_ocr_row_char_rects(row, source_image, lang_str=None):
+    """按需对单行裁剪局部运行 Tesseract image_to_boxes 获取真实字符框，仅在文本对齐时采用。"""
+    if row is None or not row.text or row.has_exact_char_rects or row._tess_char_checked:
+        return bool(getattr(row, "has_exact_char_rects", False))
+    row._tess_char_checked = True
+    if source_image is None:
+        return False
+    try:
+        if isinstance(source_image, QImage):
+            if source_image.isNull():
+                return False
+            arr = _qimage_to_rgb_array(source_image)
+        else:
+            arr = source_image
+        if arr is None or arr.size == 0:
+            return False
+        img_h, img_w = arr.shape[:2]
+        pad_px = max(4, int(round(row.rect.height() * 0.25)))
+        cx0 = max(0, row.rect.left() - pad_px)
+        cy0 = max(0, row.rect.top() - pad_px)
+        cx1 = min(img_w, row.rect.right() + 1 + pad_px)
+        cy1 = min(img_h, row.rect.bottom() + 1 + pad_px)
+        if cx1 - cx0 < 6 or cy1 - cy0 < 6:
+            return False
+        crop = arr[cy0:cy1, cx0:cx1]
+        canvas, scale, pad = _prepare_gray_for_tesseract(crop)
+        req_lang = lang_str
+        if not req_lang:
+            req_lang, _ = _resolve_ocr_tesseract_lang()
+        boxes_str = pytesseract.image_to_boxes(canvas, lang=req_lang, config="--psm 7")
+        if not boxes_str:
+            return False
+
+        canvas_h = canvas.shape[0]
+        parsed = []
+        for line in boxes_str.splitlines():
+            parts = line.strip().split()
+            if len(parts) < 5:
+                continue
+            ch = parts[0]
+            try:
+                bx1, by1, bx2, by2 = int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
+            except ValueError:
+                continue
+            # Tesseract 坐标原点在左下角，转换回原图左上角坐标
+            ox0 = cx0 + (bx1 - pad) / scale
+            ox1 = cx0 + (bx2 - pad) / scale
+            oy0 = cy0 + ((canvas_h - by2) - pad) / scale
+            oy1 = cy0 + ((canvas_h - by1) - pad) / scale
+            r = QRect(
+                int(round(ox0)), int(round(oy0)),
+                max(1, int(round(ox1 - ox0))), max(1, int(round(oy1 - oy0))),
+            )
+            parsed.append((ch, r))
+
+        if not parsed:
+            return False
+
+        # 严格校验字符序列对齐（忽略空白差异并做 NFC 规范化比对，对齐才采用真实字符框）
+        row_clusters = _split_grapheme_clusters(row.text)
+        non_space_clusters = [(s, e, unicodedata.normalize("NFC", row.text[s:e])) for s, e in row_clusters if not row.text[s:e].isspace()]
+        tess_text_joined = "".join(ch for ch, _ in parsed if not ch.isspace())
+        tess_clusters = []
+        raw_t = "".join(ch for ch, _ in parsed)
+        for ts, te in _split_grapheme_clusters(raw_t):
+            frag = raw_t[ts:te]
+            if frag.isspace():
+                continue
+            u_rect = QRect(parsed[ts][1])
+            for k in range(ts + 1, te):
+                u_rect = u_rect.united(parsed[k][1])
+            tess_clusters.append((unicodedata.normalize("NFC", frag), u_rect))
+
+        if len(tess_clusters) != len(non_space_clusters):
+            return False
+        norm_row = "".join(c[2].lower() for c in non_space_clusters)
+        norm_tess = "".join(c[0].lower() for c in tess_clusters)
+        if norm_row != norm_tess:
+            return False
+
+        new_rects = [QRect(r) for r in row.char_rects] if len(row.char_rects) == len(row.text) else _estimate_char_rects(row.rect, row.text)
+        for (s, e, _), (_, tr) in zip(non_space_clusters, tess_clusters):
+            aligned_r = QRect(tr.left(), row.rect.top(), max(1, tr.width()), row.rect.height())
+            for k in range(s, e):
+                new_rects[k] = QRect(aligned_r)
+        # 空白字符用左右相邻真实字符框间隙填充
+        for s, e in row_clusters:
+            if row.text[s:e].isspace():
+                left_x = new_rects[s - 1].right() + 1 if s > 0 else row.rect.left()
+                right_x = new_rects[e].left() if e < len(row.text) else row.rect.right() + 1
+                sp_r = QRect(left_x, row.rect.top(), max(2, right_x - left_x), row.rect.height())
+                for k in range(s, e):
+                    new_rects[k] = QRect(sp_r)
+
+        row.char_rects = new_rects
+        row.has_exact_char_rects = True
+        return True
+    except Exception as e:
+        logging.debug("局部 Tesseract 字符框细化未启用或失败: %s", e)
+        return False
+
+
+def ocr_doc_row_caret_stops(row):
+    """返回该行合法的插入点偏移列表（0..len(text)）：
+    - 具备真实对齐字符框时：按字素簇边界（绝不割开组合音标）；
+    - 无真实字符框时：按真实词框边界吸附，绝不把估算框伪装成逐字坐标。
+    """
+    text = row.text or ""
+    n = len(text)
+    if n == 0:
+        return [0]
+    clusters = _split_grapheme_clusters(text)
+    cluster_bounds = {0, n}
+    for s, e in clusters:
+        cluster_bounds.add(s)
+        cluster_bounds.add(e)
+
+    if getattr(row, "has_exact_char_rects", False):
+        return sorted(cluster_bounds)
+
+    # 无真实逐字坐标：优先按真实词框边界吸附
+    word_spans = getattr(row, "word_spans", None)
+    if word_spans:
+        stops = {0, n}
+        for ws, we, _wr in word_spans:
+            s = max(0, min(n, int(ws)))
+            e = max(0, min(n, int(we)))
+            # 确保词边界不落入组合音标内部
+            for cs, ce in clusters:
+                if cs < s < ce:
+                    s = cs
+                if cs < e < ce:
+                    e = ce
+            stops.add(s)
+            stops.add(e)
+        return sorted(stops)
+
+    return [0, n]
+
+
+def _ocr_row_unit_rect(row, start_ci, end_ci):
+    """计算行内区间 [start_ci, end_ci) 的合并视觉包围盒。"""
+    if start_ci < len(row.char_rects) and end_ci - 1 < len(row.char_rects) and start_ci < end_ci:
+        r = QRect(row.char_rects[start_ci])
+        for k in range(start_ci + 1, end_ci):
+            r = r.united(row.char_rects[k])
+        return r
+    return QRect(row.rect)
+
+
+def ocr_doc_char_at(doc, lx, ly, source_image=None):
+    """在图像坐标系中定位光标所在字符/字素簇起始索引 (row_idx, char_idx)。"""
     if doc is None or doc.is_empty():
         return None
-    pt = QPoint(int(lx), int(ly))
+    pt = QPoint(int(round(lx)), int(round(ly)))
     for ri, row in enumerate(doc.rows):
         if ly < row.rect.top() - 3 or ly > row.rect.bottom() + 3:
             continue
-        for ci, cr in enumerate(row.char_rects):
-            if cr.adjusted(-2, -2, 2, 2).contains(pt):
-                return (ri, ci)
+        if lx < row.rect.left() - 3 or lx > row.rect.right() + 3:
+            continue
+        if source_image is not None and not row.has_exact_char_rects and not row._tess_char_checked:
+            refine_ocr_row_char_rects(row, source_image)
+        stops = ocr_doc_row_caret_stops(row)
+        for u_idx in range(len(stops) - 1):
+            s, e = stops[u_idx], stops[u_idx + 1]
+            ur = _ocr_row_unit_rect(row, s, e)
+            if ur.adjusted(-2, -2, 2, 2).contains(pt):
+                return (ri, s)
     return None
 
 
@@ -4386,8 +5016,8 @@ def ocr_doc_flat(doc, row_indices=None):
     return [(ri, ci) for ri in row_indices for ci in range(len(rows[ri].text))]
 
 
-def ocr_doc_index_at(doc, lx, ly, row_indices=None):
-    """将图像坐标映射为阅读顺序中的字符索引。"""
+def ocr_doc_caret_at(doc, lx, ly, row_indices=None, source_image=None):
+    """将图像坐标映射为阅读顺序中的插入点 (row_idx, caret_offset)，caret_offset ∈ [0, len(row.text)]。"""
     if doc is None or doc.is_empty():
         return None
     rows = doc.rows
@@ -4411,10 +5041,64 @@ def ocr_doc_index_at(doc, lx, ly, row_indices=None):
 
     ri = min(candidates, key=lambda i: (vdist(rows[i]), hdist(rows[i])))
     row = rows[ri]
-    for ci, cr in enumerate(row.char_rects):
-        if cr.center().x() >= lx:
-            return (ri, ci)
-    return (ri, max(0, len(row.char_rects) - 1))
+    if source_image is not None and not row.has_exact_char_rects and not row._tess_char_checked:
+        refine_ocr_row_char_rects(row, source_image)
+
+    stops = ocr_doc_row_caret_stops(row)
+    if len(stops) <= 1:
+        return (ri, 0)
+    for idx in range(len(stops) - 1):
+        s, e = stops[idx], stops[idx + 1]
+        ur = _ocr_row_unit_rect(row, s, e)
+        mid_x = ur.left() + ur.width() * 0.5
+        if lx < mid_x:
+            return (ri, s)
+    return (ri, stops[-1])
+
+
+def ocr_doc_select_between_carets(doc, start_caret, end_caret, row_indices=None):
+    """基于半开区间 [start_caret, end_caret) 生成选中字符索引集合，双向拖选一致、杜绝末尾多选。"""
+    if doc is None or doc.is_empty() or start_caret is None or end_caret is None:
+        return set()
+    rows = doc.rows
+    candidates = list(row_indices) if row_indices is not None else list(range(len(rows)))
+    if not candidates:
+        candidates = list(range(len(rows)))
+    row_order = {ri: idx for idx, ri in enumerate(candidates)}
+    s_ri, s_off = start_caret
+    e_ri, e_off = end_caret
+    if s_ri not in row_order or e_ri not in row_order:
+        return set()
+
+    def _caret_rank(ri, off):
+        return (row_order[ri], off)
+
+    if _caret_rank(s_ri, s_off) <= _caret_rank(e_ri, e_off):
+        lo_ri, lo_off = s_ri, s_off
+        hi_ri, hi_off = e_ri, e_off
+    else:
+        lo_ri, lo_off = e_ri, e_off
+        hi_ri, hi_off = s_ri, s_off
+
+    if lo_ri == hi_ri and lo_off == hi_off:
+        return set()
+
+    selected = set()
+    lo_ord = row_order[lo_ri]
+    hi_ord = row_order[hi_ri]
+    for ord_idx in range(lo_ord, hi_ord + 1):
+        ri = candidates[ord_idx]
+        n = len(rows[ri].text)
+        c_start = max(0, min(n, lo_off)) if ord_idx == lo_ord else 0
+        c_end = max(0, min(n, hi_off)) if ord_idx == hi_ord else n
+        for ci in range(c_start, c_end):
+            selected.add((ri, ci))
+    return selected
+
+
+def ocr_doc_index_at(doc, lx, ly, row_indices=None):
+    """兼容旧接口：返回插入点坐标 (row_idx, caret_offset)。"""
+    return ocr_doc_caret_at(doc, lx, ly, row_indices=row_indices)
 
 
 def ocr_doc_selected_text(doc, selected_set):
@@ -4856,7 +5540,7 @@ def _rapid_ocr_with_retry(rapid_engine, rgb_arr):
 
 
 def _group_tess_words_into_lines(tess_words, image_size):
-    """将 Tesseract 词级结果通过 build_ocr_doc 聚合成视觉行并附带行平均置信度。"""
+    """将 Tesseract 词级结果聚合成视觉行，保留每个词的真实包围盒与行平均置信度。"""
     if not tess_words:
         return []
     doc = build_ocr_doc(tess_words, image_size)
@@ -4867,18 +5551,24 @@ def _group_tess_words_into_lines(tess_words, image_size):
     for item in tess_words:
         rect = _ocr_item_bbox(item[0])
         if rect is not None:
-            word_items.append((rect, float(item[2]) if len(item) > 2 else 0.5))
+            word_items.append((rect, str(item[1]).strip(), float(item[2]) if len(item) > 2 else 0.5))
 
     grouped = []
     for row in doc.rows:
         txt = re.sub(r'(?<=[\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])', '', row.text).strip()
         if not txt:
             continue
-        confs = [c for wr, c in word_items if row.rect.intersects(wr)]
+        matched_words = [(wr, wt, c) for wr, wt, c in word_items if row.rect.intersects(wr)]
+        matched_words.sort(key=lambda it: it[0].left())
+        confs = [c for _, _, c in matched_words]
         avg_conf = sum(confs) / len(confs) if confs else 0.5
+        word_spans = [(wr, wt) for wr, wt, _ in matched_words if wt]
         r = row.rect
         box = [[r.left(), r.top()], [r.right(), r.top()], [r.right(), r.bottom()], [r.left(), r.bottom()]]
-        grouped.append([box, txt, avg_conf])
+        if word_spans:
+            grouped.append([box, txt, avg_conf, word_spans])
+        else:
+            grouped.append([box, txt, avg_conf])
     return grouped
 
 
@@ -4946,23 +5636,7 @@ def _win_ocr_clusters_for_tile(bgr, langs=("zh-Hans-CN", "en-US")):
                     else:
                         groups[-1].append(wd)
                 for grp in groups:
-                    # 剥离 WinOCR 在文件列表/菜单左侧把图标识别出的前导孤立词盒（如 Ü / 同 / 国 / 口 / a(紧接文件名)）
-                    while len(grp) >= 2:
-                        w0 = str(grp[0].text or "").strip()
-                        w1 = str(grp[1].text or "").strip()
-                        is_sym_icon = (
-                            re.fullmatch(r'[\u00C0-\u024F©®™•·◦▪▸►□■▫○●◌◎◇◆◈|]|[口囗凵曰白国同回图目日四困团圆因网]|C\)', w0)
-                            and re.match(r'^[A-Za-z0-9._\-\u4e00-\u9fff]', w1)
-                        )
-                        is_file_icon_char = (
-                            len(w0) == 1 and w0.isascii() and w0.isalnum()
-                            and ('.' in w1 or '_' in w1 or '-' in w1)
-                            and re.match(r'^[A-Za-z0-9._\-]+\.[A-Za-z0-9]{1,6}$', w1)
-                        )
-                        if is_sym_icon or is_file_icon_char:
-                            grp = grp[1:]
-                        else:
-                            break
+                    # 取字保留 OCR 原文（去图标与清噪声仅在翻译视图 build_translation_blocks 中应用）
                     parts = []
                     word_spans = []
                     x0 = min(wd.bounding_rect.x for wd in grp)
@@ -5095,12 +5769,19 @@ def win_ocr_lines(image_rgb):
     return _dedup_tiled_boxes(candidates)
 
 
-def _fuse_rapid_and_tesseract(rapid_lines, tess_words, image_size):
+def _contains_thai_or_vietnamese(text):
+    """检测文本是否包含泰文或越南语特有变音字母。"""
+    if not text:
+        return False
+    return bool(re.search(r'[\u0E00-\u0E7F\u0102\u0103\u0110\u0111\u0128\u0129\u0168\u0169\u01A0\u01A1\u01AF\u01B0\u1EA0-\u1EF9]', text))
+
+
+def _fuse_rapid_and_tesseract(rapid_lines, tess_words, image_size, prefer_tess=False):
     """
     空间框级融合 RapidOCR 与 Tesseract：
-    - RapidOCR 空白/漏检区域：直接补入 Tesseract 行；
-    - RapidOCR 极低置信度框 (<0.62) 且 Tesseract 高置信度 (>=0.72)：局部替换；
-    - 避免把孤立误识别噪声替代掉整段正常结果。
+    - RapidOCR 空白/漏检区域：直接补入 Tesseract 行（保留词框）；
+    - 用户显式选择泰语/越南语（prefer_tess=True）且 Tesseract 产出有效文本时，不依赖 RapidOCR 低置信度门槛，优先采用 Tesseract；
+    - 常规模式下仅在 RapidOCR 低置信度且 Tesseract 高置信度时局部替换。
     """
     tess_lines = _group_tess_words_into_lines(tess_words, image_size)
     if not rapid_lines:
@@ -5111,11 +5792,12 @@ def _fuse_rapid_and_tesseract(rapid_lines, tess_words, image_size):
     fused = [list(it) for it in rapid_lines]
     fused_rects = [_ocr_item_bbox(it[0]) for it in fused]
 
-    for t_box, t_text, t_conf in tess_lines:
+    for t_entry in tess_lines:
+        t_box, t_text, t_conf = t_entry[0], t_entry[1], t_entry[2]
         t_rect = _ocr_item_bbox(t_box)
         if t_rect is None:
             continue
-        if not any(ch.isalnum() or ('\u4e00' <= ch <= '\u9fff') for ch in t_text):
+        if not any(ch.isalnum() or ('\u4e00' <= ch <= '\u9fff') or _contains_thai_or_vietnamese(ch) for ch in t_text):
             continue
 
         overlaps = []
@@ -5130,27 +5812,34 @@ def _fuse_rapid_and_tesseract(rapid_lines, tess_words, image_size):
             if inter.height() >= min_h * 0.45 and inter.width() >= min_w * 0.30:
                 overlaps.append(idx)
 
+        t_is_sea_script = _contains_thai_or_vietnamese(t_text)
+        force_replace = bool(prefer_tess and (t_is_sea_script or t_conf >= 0.55))
+
         if not overlaps:
-            if t_conf >= 0.42:
-                fused.append([t_box, t_text, t_conf])
+            if force_replace or t_conf >= 0.42:
+                fused.append(list(t_entry))
                 fused_rects.append(t_rect)
         elif len(overlaps) == 1:
             idx = overlaps[0]
             r_score = float(fused[idx][2]) if len(fused[idx]) > 2 else 1.0
             r_text = str(fused[idx][1]).strip()
-            can_replace = (r_score < 0.62 and t_conf >= 0.72) or (r_score <= 0.75 and t_conf >= 0.85)
-            if can_replace and len(t_text.replace(" ", "")) >= max(2, int(len(r_text.replace(" ", "")) * 0.82)):
-                fused[idx] = [t_box, t_text, t_conf]
+            if force_replace:
+                fused[idx] = list(t_entry)
                 fused_rects[idx] = t_rect
+            else:
+                can_replace = (r_score < 0.62 and t_conf >= 0.72) or (r_score <= 0.75 and t_conf >= 0.85)
+                if can_replace and len(t_text.replace(" ", "")) >= max(2, int(len(r_text.replace(" ", "")) * 0.82)):
+                    fused[idx] = list(t_entry)
+                    fused_rects[idx] = t_rect
         else:
-            # 多个低分碎片跨同一整行时，用高置信度 Tesseract 行整体替换
-            if t_conf >= 0.85 and all((float(fused[k][2]) if len(fused[k]) > 2 else 1.0) <= 0.76 for k in overlaps):
+            # 多个碎片跨同一整行时，在强制模式或高置信度下整体替换
+            if force_replace or (t_conf >= 0.85 and all((float(fused[k][2]) if len(fused[k]) > 2 else 1.0) <= 0.76 for k in overlaps)):
                 merged_r_len = sum(len(str(fused[k][1]).replace(" ", "")) for k in overlaps)
-                if len(t_text.replace(" ", "")) >= max(2, int(merged_r_len * 0.85)):
+                if force_replace or len(t_text.replace(" ", "")) >= max(2, int(merged_r_len * 0.85)):
                     for k in sorted(overlaps, reverse=True):
                         fused.pop(k)
                         fused_rects.pop(k)
-                    fused.append([t_box, t_text, t_conf])
+                    fused.append(list(t_entry))
                     fused_rects.append(t_rect)
 
     return fused
@@ -5172,32 +5861,54 @@ class OcrWorker(_ManagedQThread):
         self.use_ai = use_ai
         # fast=True 时仅跑本地 RapidOCR 并直接返回版面文本，跳过耗时的 Tesseract 融合
         self.fast = fast
+        self._cancel_event = threading.Event()
         self.detected_codes = []
         self.ocr_doc = None
         self.ocr_warning = ""
 
+    def cancel(self):
+        self._cancel_event.set()
+
+    def is_cancelled(self):
+        return self._cancel_event.is_set()
+
     def run(self):
         try:
+            if self.is_cancelled():
+                return
             arr = _qimage_to_rgb_array(self.image)
 
             # 同步扫描二维码与一维条码，纯码截图也能直接解码
-            if not self.fast:
+            if not self.fast and not self.is_cancelled():
                 try:
                     self.detected_codes = detect_codes_in_image(arr if arr is not None else self.image)
-                    if self.detected_codes:
+                    if self.detected_codes and not self.is_cancelled():
                         self.codes_ready.emit(self.detected_codes)
                 except Exception as ex_c:
                     logging.warning("QR/Barcode 识别异常: %s", ex_c)
 
-            # AI 识别模式（失败时自动回退到本地离线 OCR，并附带警告提示）
+            if self.is_cancelled():
+                return
+
+            # AI 识别模式（失败或返回空结果时均自动回退到本地离线 OCR，并附带警告提示）
             if self.use_ai:
                 try:
                     result = ai_ocr_recognize(self.image)
-                    self.ocr_done.emit(result if result else "")
-                    return
+                    if self.is_cancelled():
+                        return
+                    if (result or "").strip():
+                        self.ocr_done.emit(result)
+                        return
+                    logging.warning("AI OCR 返回空结果，将自动回退本地 OCR")
+                    self.ocr_warning = "AI 识别返回空结果，已自动回退本地 OCR"
                 except Exception as ex_ai:
+                    if self.is_cancelled():
+                        return
                     logging.warning("AI OCR 失败，将尝试回退本地 OCR: %s", ex_ai)
                     self.ocr_warning = f"AI 识别失败，已回退本地 OCR：{ex_ai}"
+
+            if self.is_cancelled():
+                return
 
             if arr is None:
                 if self.ocr_warning:
@@ -5206,14 +5917,22 @@ class OcrWorker(_ManagedQThread):
                     self.ocr_done.emit("")
                 return
 
+            settings = load_settings()
+            req_lang, explicit_sea_or_lang = _resolve_ocr_tesseract_lang(settings)
+            lang_mode = str(settings.get("ocr_lang_mode", "auto") or "auto").strip().lower()
+            manual_tha_vie = lang_mode in ("tha", "vie")
+
             # 1. 运行 RapidOCR（含 RGB→BGR、小字放大留白、大图滑窗切片与低置信度对比增强重识）
             rapid_lines = []
             rapid_engine = get_rapid_ocr_engine()
-            if rapid_engine is not None:
+            if rapid_engine is not None and not self.is_cancelled():
                 try:
                     rapid_lines = _rapid_ocr_with_retry(rapid_engine, arr)
                 except Exception as ex_r:
                     logging.warning(f"RapidOCR 执行异常: {ex_r}")
+
+            if self.is_cancelled():
+                return
 
             # 2. 若 RapidOCR 未安装或置信度偏低，启用 Windows 内置 OCR（即使快扫模式低置信度时也轻量互补）
             _tot, mean_conf, _chars, low_ratio = _ocr_quality_stats(rapid_lines)
@@ -5222,7 +5941,7 @@ class OcrWorker(_ManagedQThread):
                 or (not self.fast and (mean_conf < 0.78 or low_ratio > 0.25))
                 or (self.fast and (mean_conf < 0.74 or low_ratio > 0.30))
             )
-            if need_win_ocr:
+            if need_win_ocr and not self.is_cancelled():
                 try:
                     win_lines = win_ocr_lines(arr)
                     if win_lines:
@@ -5233,47 +5952,58 @@ class OcrWorker(_ManagedQThread):
                 except Exception as ex_win:
                     logging.warning(f"Windows OCR 融合异常: {ex_win}")
 
+            if self.is_cancelled():
+                return
+
             # 2.5 快扫模式下未检出文字时补扫二维码/条形码，避免纯码截图毫无反应
             if self.fast and not rapid_lines and not self.detected_codes:
                 try:
                     self.detected_codes = detect_codes_in_image(arr)
-                    if self.detected_codes:
+                    if self.detected_codes and not self.is_cancelled():
                         self.codes_ready.emit(self.detected_codes)
                 except Exception as ex_fc:
                     logging.warning("快扫 QR/Barcode 兜底识别异常: %s", ex_fc)
 
-            # 3. 按需运行 Tesseract（无 RapidOCR 时的非快扫高精度融合、小语种兜底或其余引擎空白/低置信度补全）
-            settings = load_settings()
-            use_sea_langs = bool(settings.get("ocr_enable_sea_langs", False))
+            # 3. 按需运行 Tesseract（显式选择泰/越/东南亚语言时不依赖低置信度触发）
             _tot, mean_conf, _chars, low_ratio = _ocr_quality_stats(rapid_lines)
-            need_tess = (not rapid_lines) or use_sea_langs or (rapid_engine is None and not self.fast) or (
-                not self.fast and (mean_conf < 0.76 or low_ratio > 0.25)
+            need_tess = (
+                (not rapid_lines)
+                or explicit_sea_or_lang
+                or (rapid_engine is None and not self.fast)
+                or (not self.fast and (mean_conf < 0.76 or low_ratio > 0.25))
             )
-            if need_tess:
+            if need_tess and not self.is_cancelled():
                 try:
-                    req_lang = TESSERACT_LANGS if use_sea_langs else AUTO_OCR_LANGS
-                    tess_min_conf = 25 if rapid_lines else 18
+                    tess_min_conf = 15 if manual_tha_vie else (25 if rapid_lines else 18)
                     tess_words = tesseract_ocr_lines(
                         arr, lang_str=req_lang, min_conf=tess_min_conf, allow_fallback_langs=(not rapid_lines)
                     )
-                    if tess_words:
-                        rapid_lines = _fuse_rapid_and_tesseract(rapid_lines, tess_words, self.image.size())
+                    if tess_words and not self.is_cancelled():
+                        rapid_lines = _fuse_rapid_and_tesseract(
+                            rapid_lines, tess_words, self.image.size(), prefer_tess=manual_tha_vie or explicit_sea_or_lang
+                        )
                         logging.info("Tesseract 空间融合完成: 当前共 %d 个文本块", len(rapid_lines))
                 except Exception as ex_tb:
                     logging.warning(f"Tesseract 空间融合异常: {ex_tb}")
 
-            # 3. 统一通过 build_ocr_doc 构建版面坐标与整洁的行序/空格文本
+            if self.is_cancelled():
+                return
+
+            # 4. 统一通过 build_ocr_doc 构建版面坐标与整洁的行序/空格文本
             if rapid_lines:
                 try:
                     doc = build_ocr_doc(rapid_lines, self.image.size())
                     if doc is not None and not doc.is_empty():
                         self.ocr_doc = doc
-                        self.doc_ready.emit(doc)
-                        self.ocr_done.emit(doc.text)
+                        if not self.is_cancelled():
+                            self.doc_ready.emit(doc)
+                            self.ocr_done.emit(doc.text)
                         return
                 except Exception as ex_doc:
                     logging.warning(f"OCR 版面构建异常: {ex_doc}")
 
+            if self.is_cancelled():
+                return
             if self.ocr_warning and not rapid_lines:
                 self.ocr_done.emit(f"识别发生错误:\n{self.ocr_warning}")
                 return
@@ -5282,7 +6012,8 @@ class OcrWorker(_ManagedQThread):
 
         except Exception as e:
             logging.error("OCR Worker Error: %s", e, exc_info=True)
-            self.ocr_done.emit(f"识别发生错误:\n{e}")
+            if not self.is_cancelled():
+                self.ocr_done.emit(f"识别发生错误:\n{e}")
 
 # ==========================================
 # 共用划词右键菜单辅助
@@ -5379,8 +6110,8 @@ def _prep_text_for_translate(text, use_ai=False):
     return stem.replace('_', ' ') + ext
 
 
-class RowTranslationWorker(QThread):
-    """按行并发翻译，逐行回传，避免整段翻译无法定位到原文位置。"""
+class RowTranslationWorker(_ManagedQThread):
+    """按行/段并发翻译，逐块回传；支持安全取消，401/403 立即停止且不拆成多次重试。"""
 
     row_ready = pyqtSignal(int, str)
     progress = pyqtSignal(int, int)
@@ -5392,32 +6123,39 @@ class RowTranslationWorker(QThread):
         self.target_lang = target_lang
         self.use_ai = use_ai
         self._cancelled = False
+        self._auth_failed = False
 
     def cancel(self):
         self._cancelled = True
 
     def _translate_one(self, text):
-        if self._cancelled or not text.strip():
+        if self._cancelled or self._auth_failed or not text.strip():
             return text
         if _looks_like_target(text, self.target_lang):
             return text
         send_text = _prep_text_for_translate(text, self.use_ai)
         last_err = None
         for attempt in range(2):
-            if self._cancelled:
+            if self._cancelled or self._auth_failed:
                 return text
             try:
                 if self.use_ai:
                     res, _ = ai_translate_single_chunk(
                         send_text, self.target_lang, 'auto', timeout=25,
-                        is_cancelled_fn=lambda: self._cancelled
+                        is_cancelled_fn=lambda: self._cancelled or self._auth_failed
                     )
                 else:
-                    res, _ = translate_single_chunk(send_text, self.target_lang, 'auto', timeout=8)
+                    res, _ = translate_single_chunk(
+                        send_text, self.target_lang, 'auto', timeout=8,
+                        is_cancelled_fn=lambda: self._cancelled or self._auth_failed
+                    )
                 return res if res else text
+            except TranslationAuthError as auth_ex:
+                self._auth_failed = True
+                raise auth_ex
             except Exception as ex:
                 last_err = ex
-                if attempt == 0 and not self._cancelled:
+                if attempt == 0 and not self._cancelled and not self._auth_failed:
                     time.sleep(0.2)
         if last_err is not None:
             raise last_err
@@ -5443,6 +6181,8 @@ class RowTranslationWorker(QThread):
 
     def _translate_batch(self, indices):
         results = [None] * len(indices)
+        if self._cancelled or self._auth_failed:
+            return [self.texts[i] for i in indices], False
         pending = []
         for pos, i in enumerate(indices):
             if _looks_like_target(self.texts[i], self.target_lang):
@@ -5458,29 +6198,49 @@ class RowTranslationWorker(QThread):
             try:
                 translated_list = ai_translate_batch(
                     plain, self.target_lang, timeout=30,
-                    is_cancelled_fn=lambda: self._cancelled
+                    is_cancelled_fn=lambda: self._cancelled or self._auth_failed
                 )
                 for (pos, _i), trans in zip(pending, translated_list):
                     results[pos] = trans if trans else self.texts[_i]
                 return results, True
+            except TranslationAuthError as auth_ex:
+                # 401/403 鉴权失败立即停止，绝不拆分成逐块重试
+                self._auth_failed = True
+                logging.warning("AI 批量翻译鉴权失败，立即中止避免重复重试: %s", auth_ex)
+                return [self.texts[i] for i in indices], False
             except Exception as e:
                 logging.warning("AI 批量上下文翻译失败，回退逐块翻译: %s", e)
 
         if self.use_ai or len(pending) == 1:
             ok = True
             for pos, i in pending:
+                if self._cancelled or self._auth_failed:
+                    results[pos] = self.texts[i]
+                    ok = False
+                    continue
                 try:
                     results[pos] = self._translate_one(self.texts[i])
+                except TranslationAuthError:
+                    self._auth_failed = True
+                    results[pos] = self.texts[i]
+                    ok = False
+                    break
                 except Exception:
                     results[pos] = self.texts[i]
                     ok = False
+            for pos, i in enumerate(indices):
+                if results[pos] is None:
+                    results[pos] = self.texts[i]
             return results, ok
 
         # 普通在线翻译把多个段落拼成一次请求；用 [[n]] 编号并容忍空格/全角括号变形
         plain = [_prep_text_for_translate(self.texts[i].replace("\n\n", "\n"), use_ai=False) for _, i in pending]
         try:
             marked = "\n\n".join(f"[[{k + 1}]] {p}" for k, p in enumerate(plain))
-            res, _ = translate_single_chunk(marked, self.target_lang, 'auto', timeout=12)
+            res, _ = translate_single_chunk(
+                marked, self.target_lang, 'auto', timeout=12,
+                is_cancelled_fn=lambda: self._cancelled or self._auth_failed
+            )
             matches = list(re.finditer(r'\[\s*\[\s*(\d+)\s*\]\s*\]|【\s*【\s*(\d+)\s*】\s*】', res or ""))
             if len(matches) == len(pending):
                 ok = True
@@ -5501,43 +6261,63 @@ class RowTranslationWorker(QThread):
 
         ok = True
         for pos, i in pending:
+            if self._cancelled or self._auth_failed:
+                results[pos] = self.texts[i]
+                ok = False
+                continue
             try:
                 results[pos] = self._translate_one(self.texts[i])
             except Exception:
                 results[pos] = self.texts[i]
                 ok = False
+        for pos, i in enumerate(indices):
+            if results[pos] is None:
+                results[pos] = self.texts[i]
         return results, ok
 
     def run(self):
         total = len(self.texts)
         if total == 0:
-            self.all_done.emit(True)
+            if not self._cancelled:
+                self.all_done.emit(True)
             return
         ok_all = True
         done = 0
         batches = self._build_batches()
+        pool = ThreadPoolExecutor(max_workers=min(5 if not self.use_ai else 4, max(1, len(batches))))
+        future_map = {}
         try:
-            with ThreadPoolExecutor(max_workers=min(5 if not self.use_ai else 4, max(1, len(batches)))) as pool:
-                future_map = {pool.submit(self._translate_batch, b): b for b in batches}
-                for fut in as_completed(future_map):
-                    if self._cancelled:
-                        break
-                    batch = future_map[fut]
-                    try:
-                        results, ok = fut.result()
-                        ok_all = ok_all and ok
-                    except Exception:
-                        results = [self.texts[i] for i in batch]
-                        ok_all = False
-                    for i, result in zip(batch, results):
-                        done += 1
-                        if not self._cancelled:
-                            self.row_ready.emit(i, result)
-                            self.progress.emit(done, total)
+            for b in batches:
+                if self._cancelled or self._auth_failed:
+                    break
+                future_map[pool.submit(self._translate_batch, b)] = b
+            for fut in as_completed(future_map):
+                if self._cancelled or self._auth_failed:
+                    for pending_fut in future_map:
+                        pending_fut.cancel()
+                    break
+                batch = future_map[fut]
+                try:
+                    results, ok = fut.result()
+                    ok_all = ok_all and ok
+                except Exception:
+                    results = [self.texts[i] for i in batch]
+                    ok_all = False
+                for i, result in zip(batch, results):
+                    done += 1
+                    if not self._cancelled:
+                        self.row_ready.emit(i, result)
+                        self.progress.emit(done, total)
         except Exception as e:
             logging.warning("逐行翻译异常: %s", e)
             ok_all = False
-        self.all_done.emit(ok_all and not self._cancelled)
+        finally:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                pool.shutdown(wait=False)
+        if not self._cancelled:
+            self.all_done.emit(ok_all and not self._auth_failed)
 
 
 class TranslationBlock:
@@ -8216,22 +8996,46 @@ def find_scroll_append_start(prev_img, next_img):
 
 
 def stitch_scroll_frame_images(frames):
+    """优先逐帧匹配拼接长图，严格记录低置信度帧，绝不静默错拼整屏重复画面。"""
     frames = normalize_scroll_frames(frames)
     if not frames:
-        return None, {"frames": 0, "appended": 0, "skipped": 0}
+        return None, {"frames": 0, "appended": 0, "skipped": 0, "fallbacks": 0, "low_confidence_frames": 0}
     if len(frames) == 1:
-        return frames[0], {"frames": 1, "appended": 0, "skipped": 0}
+        return frames[0], {"frames": 1, "appended": 0, "skipped": 0, "fallbacks": 0, "low_confidence_frames": 0}
 
     base_img = frames[0].copy()
     last_frame = frames[0]
-    stats = {"frames": len(frames), "appended": 0, "skipped": 0, "fallbacks": 0}
+    stats = {"frames": len(frames), "appended": 0, "skipped": 0, "fallbacks": 0, "low_confidence_frames": 0}
+    matched_steps = []
 
-    for next_img in frames[1:]:
+    for frame_idx, next_img in enumerate(frames[1:], start=1):
         append_start, score, method = find_scroll_append_start(last_frame, next_img)
         if append_start is None:
             stats["skipped"] += 1
             logging.debug("跳过重复/过小滚动帧: method=%s score=%.3f", method, score)
             continue
+
+        low_conf = False
+        if method == "fallback":
+            # 二次尝试严格逐帧像素差匹配（MAD <= 14.0 才视为可信匹配）
+            est_delta, est_diff = estimate_scroll_delta(last_frame, next_img)
+            if est_delta is not None and est_diff <= 14.0:
+                append_start = max(0, next_img.shape[0] - int(est_delta))
+                method = "delta-exact"
+                score = est_diff
+            else:
+                low_conf = True
+                stats["fallbacks"] += 1
+                stats["low_confidence_frames"] += 1
+                # 低置信度时若已有可信历史步长，用中位步长保守拼接并向用户明确提示，绝不静默拼整屏
+                if matched_steps:
+                    fallback_step = int(round(float(np.median(matched_steps))))
+                    append_start = max(0, next_img.shape[0] - max(SCROLL_MIN_UNIQUE_PIXELS, min(fallback_step, next_img.shape[0])))
+                else:
+                    # 连首段都无法可信匹配：跳过并提示低置信度，不把整屏直接粘到后面
+                    stats["skipped"] += 1
+                    last_frame = next_img
+                    continue
 
         append_start = max(0, min(int(append_start), next_img.shape[0]))
         unique_pixels = next_img[append_start:, :]
@@ -8239,14 +9043,14 @@ def stitch_scroll_frame_images(frames):
             stats["skipped"] += 1
             continue
 
+        if not low_conf:
+            matched_steps.append(int(unique_pixels.shape[0]))
         base_img = np.vstack((base_img, unique_pixels))
         last_frame = next_img
         stats["appended"] += 1
-        if method == "fallback":
-            stats["fallbacks"] += 1
         logging.debug(
-            "拼接滚动帧: method=%s score=%.3f append_start=%s unique_height=%s",
-            method, score, append_start, unique_pixels.shape[0]
+            "拼接滚动帧 #%d: method=%s score=%.3f append_start=%s unique_height=%s low_conf=%s",
+            frame_idx, method, score, append_start, unique_pixels.shape[0], low_conf
         )
 
     return base_img, stats
@@ -8301,47 +9105,8 @@ def estimate_fixed_scroll_step(frames):
 
 
 def stitch_fixed_step_scroll_images(frames):
-    frames = normalize_scroll_frames(frames)
-    if not frames:
-        return None, {"frames": 0, "appended": 0, "skipped": 0}
-    if len(frames) == 1:
-        return frames[0], {"frames": 1, "appended": 0, "skipped": 0, "fixed_step": 0}
-
-    fixed_step = estimate_fixed_scroll_step(frames)
-    if fixed_step is None:
-        return stitch_scroll_frame_images(frames)
-
-    base_img = frames[0].copy()
-    stats = {"frames": len(frames), "appended": 0, "skipped": 0, "fixed_step": fixed_step, "fallbacks": 0}
-    tolerance = max(6, int(fixed_step * SCROLL_FIXED_STEP_TOLERANCE))
-
-    for i in range(1, len(frames)):
-        prev_img, next_img = frames[i - 1], frames[i]
-        if is_duplicate_scroll_frame(prev_img, next_img):
-            stats["skipped"] += 1
-            continue
-
-        measured_step, diff = estimate_scroll_delta(prev_img, next_img)
-        append_step = fixed_step
-        if measured_step is not None:
-            if abs(measured_step - fixed_step) <= tolerance:
-                append_step = measured_step
-            elif measured_step < fixed_step and diff <= 18.0:
-                append_step = measured_step
-            else:
-                stats["fallbacks"] += 1
-        else:
-            stats["fallbacks"] += 1
-
-        append_step = max(SCROLL_MIN_UNIQUE_PIXELS, min(int(append_step), next_img.shape[0]))
-        unique_pixels = next_img[-append_step:, :]
-        if unique_pixels.shape[0] < SCROLL_MIN_UNIQUE_PIXELS:
-            stats["skipped"] += 1
-            continue
-        base_img = np.vstack((base_img, unique_pixels))
-        stats["appended"] += 1
-
-    return base_img, stats
+    """优先走逐帧精确匹配（stitch_scroll_frame_images），并透传低置信度统计给调用方提示用户。"""
+    return stitch_scroll_frame_images(frames)
 
 
 def send_mouse_wheel(delta):
@@ -10721,6 +11486,9 @@ class PinnedWindow(QWidget):
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.pixmap = pixmap
+        self._pin_closed = False
+        self._boss_hidden = False
+        self._temp_hidden = False
         self.main_app_ref = main_app_ref
         self._ocr_doc = ocr_doc
         self._ocr_loading = False
@@ -10823,8 +11591,10 @@ class PinnedWindow(QWidget):
 
     def _text_widget_rect(self, char_rect):
         sx, sy = self._text_geometry()
-        return QRect(int(char_rect.left() * sx), int(char_rect.top() * sy),
-                     max(1, int(char_rect.width() * sx)), max(1, int(char_rect.height() * sy)))
+        return ocr_doc_widget_rect(char_rect, sx, sy)
+
+    def _text_source_image(self):
+        return self.pixmap.toImage() if (self.pixmap and not self.pixmap.isNull()) else None
 
     def _text_char_at(self, pos):
         if not self._text_doc_ready():
@@ -10832,7 +11602,7 @@ class PinnedWindow(QWidget):
         sx, sy = self._text_geometry()
         if sx <= 0 or sy <= 0:
             return None
-        return ocr_doc_char_at(self._ocr_doc, pos.x() / sx, pos.y() / sy)
+        return ocr_doc_char_at(self._ocr_doc, pos.x() / sx, pos.y() / sy, source_image=self._text_source_image())
 
     def _text_index_at(self, pos, row_indices=None):
         if not self._text_doc_ready():
@@ -10840,7 +11610,10 @@ class PinnedWindow(QWidget):
         sx, sy = self._text_geometry()
         if sx <= 0 or sy <= 0:
             return None
-        return ocr_doc_index_at(self._ocr_doc, pos.x() / sx, pos.y() / sy, row_indices)
+        return ocr_doc_caret_at(
+            self._ocr_doc, pos.x() / sx, pos.y() / sy,
+            row_indices=row_indices, source_image=self._text_source_image()
+        )
 
     def _selected_text(self):
         return ocr_doc_selected_text(self._ocr_doc, self._text_selected)
@@ -10881,7 +11654,7 @@ class PinnedWindow(QWidget):
         if not text:
             return
         sub_doc = ocr_doc_selected_subdoc(self._ocr_doc, self._text_selected)
-        dlg = OcrResultDialog(text, None, ocr_doc=sub_doc)
+        dlg = OcrResultDialog(text, None, ocr_doc=sub_doc, auto_translate=True)
         dlg.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
         self._temp_ocr_dialog = dlg
         exec_dialog_nonmodal(dlg)
@@ -10903,11 +11676,12 @@ class PinnedWindow(QWidget):
         worker = OcrWorker(self.pixmap.toImage(), use_ai=False, fast=True)
         self._pin_ocr_worker = worker
 
-        def _on_doc(doc):
+        def _on_doc(doc, _w=worker):
+            if getattr(self, "_pin_closed", False) or self._pin_ocr_worker is not _w:
+                return
             self._ocr_loading = False
             self._ocr_doc = doc
-            if self._pin_ocr_worker is worker:
-                self._pin_ocr_worker = None
+            self._pin_ocr_worker = None
             if self._text_doc_ready():
                 pos = self.mapFromGlobal(QCursor.pos())
                 if self.rect().contains(pos) and (self._text_select_mode or (QApplication.keyboardModifiers() & Qt.ShiftModifier)):
@@ -10921,11 +11695,13 @@ class PinnedWindow(QWidget):
                 self._clear_hud()
             self.update()
 
-        def _on_done(_txt):
+        def _on_done(_txt, _w=worker):
+            if getattr(self, "_pin_closed", False):
+                return
+            if self._pin_ocr_worker is _w:
+                self._pin_ocr_worker = None
             if self._ocr_loading:
                 self._ocr_loading = False
-                if self._pin_ocr_worker is worker:
-                    self._pin_ocr_worker = None
                 if self._ocr_doc is None and notify:
                     self._show_hud("未识别到文字", ms=1400)
 
@@ -11008,7 +11784,8 @@ class PinnedWindow(QWidget):
             )
         except Exception as e:
             logging.warning("切换鼠标穿透状态失败: %s", e)
-        self.show()
+        if not getattr(self, "_boss_hidden", False):
+            self.show()
         self.update()
         self._sync_click_through_handle()
         if self._click_through:
@@ -11076,13 +11853,25 @@ class PinnedWindow(QWidget):
     def silent_ocr_copy(self):
         """静默识别贴图文字（若无文字则尝试识别二维码/条码）并直接复制进剪贴板，不打断操作"""
         try:
+            old = getattr(self, "_silent_ocr_worker", None)
+            if old is not None:
+                try:
+                    old.cancel()
+                    old.ocr_done.disconnect()
+                except Exception:
+                    pass
+                self._silent_ocr_worker = None
             QToolTip.showText(QCursor.pos(), "⚡ 正在静默识别文字...", None, QRect(), 2500)
             ocr_img = self.pixmap.toImage()
             worker = OcrWorker(ocr_img, use_ai=load_settings().get("use_ai_ocr", False))
+            self._silent_ocr_worker = worker
 
-            def _on_done(text):
+            def _on_done(text, _w=worker):
+                if getattr(self, "_pin_closed", False) or getattr(self, "_silent_ocr_worker", None) is not _w:
+                    return
+                self._silent_ocr_worker = None
                 QToolTip.hideText()
-                codes = getattr(worker, "detected_codes", [])
+                codes = getattr(_w, "detected_codes", [])
                 clean = (text or "").strip()
                 if clean:
                     QApplication.clipboard().setText(clean)
@@ -11096,7 +11885,6 @@ class PinnedWindow(QWidget):
 
             worker.ocr_done.connect(_on_done)
             worker.start()
-            self._silent_ocr_worker = worker
         except Exception as e:
             logging.warning("静默识别异常: %s", e)
 
@@ -11135,7 +11923,24 @@ class PinnedWindow(QWidget):
         else:
             super().mouseDoubleClickEvent(event)
 
+    def _cancel_pin_ocr_workers(self):
+        for attr in ("_pin_ocr_worker", "_silent_ocr_worker", "_temp_ocr_worker"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    w.cancel()
+                    for sig in (w.ocr_done, w.doc_ready):
+                        try:
+                            sig.disconnect()
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
     def closeEvent(self, event):
+        self._pin_closed = True
+        self._cancel_pin_ocr_workers()
         if getattr(self, "_ct_handle", None) is not None:
             try:
                 self._ct_handle.close()
@@ -11143,8 +11948,14 @@ class PinnedWindow(QWidget):
                 pass
             self._ct_handle = None
         if getattr(self, '_dropped_to_drawer', False):
-            if self.main_app_ref is not None and self in self.main_app_ref.pinned_windows:
-                self.main_app_ref.pinned_windows.remove(self)
+            if self.main_app_ref is not None:
+                if self in self.main_app_ref.pinned_windows:
+                    self.main_app_ref.pinned_windows.remove(self)
+                # 已主动收入抽屉的贴图从 F3 恢复栈中解绑，避免被 F3 误当作已关闭贴图复活
+                self.main_app_ref.capture_history = [
+                    it for it in getattr(self.main_app_ref, "capture_history", [])
+                    if it.get("pin_window") is not self
+                ]
             super().closeEvent(event)
             return
         if self.main_app_ref is not None:
@@ -11440,17 +12251,12 @@ class PinnedWindow(QWidget):
                 tlx = event.pos().x() / sx if sx > 0 else None
                 tly = event.pos().y() / sy if sy > 0 else None
                 row_indices = ocr_doc_column_rows(self._ocr_doc, self._text_sel_column_rect, tlx, tly)
-                end_idx = self._text_index_at(event.pos(), row_indices)
-                if end_idx is not None:
-                    flat = ocr_doc_flat(self._ocr_doc, row_indices)
-                    try:
-                        a = flat.index(self._text_sel_start_index)
-                        b = flat.index(end_idx)
-                        lo, hi = (a, b) if a <= b else (b, a)
-                        self._text_selected = set(flat[lo:hi + 1])
-                        self.update()
-                    except ValueError:
-                        pass
+                end_caret = self._text_index_at(event.pos(), row_indices)
+                if end_caret is not None:
+                    self._text_selected = ocr_doc_select_between_carets(
+                        self._ocr_doc, self._text_sel_start_index, end_caret, row_indices=row_indices
+                    )
+                    self.update()
             event.accept()
             return
 
@@ -11584,6 +12390,7 @@ class PinnedWindow(QWidget):
 
         was_visible = self.isVisible()
         if was_visible:
+            self._temp_hidden = True
             self.hide()
             if getattr(self, '_ct_handle', None) is not None:
                 try:
@@ -11602,10 +12409,11 @@ class PinnedWindow(QWidget):
                 file_drag_fn=lambda w, p: start_pixmap_file_drag(w, p),
             )
         finally:
+            self._temp_hidden = False
             self._left_dragging = False
             self._file_drag_armed = False
             self._suppress_next_context_menu = False
-            if was_visible:
+            if was_visible and not getattr(self, "_boss_hidden", False):
                 if outcome == "drop_pin" and drop_pos is not None:
                     saved_pos = QPoint(
                         max(0, drop_pos.x() - self.width() // 2),
@@ -11723,27 +12531,40 @@ class PinnedWindow(QWidget):
 
     def trigger_ocr(self):
         try:
+            old = getattr(self, "_temp_ocr_worker", None)
+            if old is not None:
+                try:
+                    old.cancel()
+                    old.ocr_done.disconnect()
+                except Exception:
+                    pass
+                self._temp_ocr_worker = None
             QToolTip.showText(QCursor.pos(), "🔤 正在识别贴图文字与条码...", None, QRect(), 2500)
             ocr_img = self.pixmap.toImage()
             worker = OcrWorker(ocr_img, use_ai=load_settings().get("use_ai_ocr", False))
-            def _on_done(text):
+            self._temp_ocr_worker = worker
+
+            def _on_done(text, _w=worker):
+                if getattr(self, "_pin_closed", False) or getattr(self, "_temp_ocr_worker", None) is not _w:
+                    return
+                self._temp_ocr_worker = None
                 QToolTip.hideText()
-                codes = getattr(worker, "detected_codes", [])
-                doc = getattr(worker, "ocr_doc", None)
-                warn = getattr(worker, "ocr_warning", "")
+                codes = getattr(_w, "detected_codes", [])
+                doc = getattr(_w, "ocr_doc", None)
+                warn = getattr(_w, "ocr_warning", "")
                 if (not text or not text.strip()) and not codes:
                     QMessageBox.information(None, "文字识别结果", "未能从贴图中识别到有效文字或二维码。")
                     return
                 dlg = OcrResultDialog(
                     text, None, detected_codes=codes, ocr_doc=doc,
-                    source_image=getattr(worker, "image", None), ocr_warning=warn
+                    source_image=getattr(_w, "image", None), ocr_warning=warn
                 )
                 dlg.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
                 self._temp_ocr_dialog = dlg
                 exec_dialog_nonmodal(dlg)
+
             worker.ocr_done.connect(_on_done)
             worker.start()
-            self._temp_ocr_worker = worker
         except Exception as e:
             logging.error("贴图 OCR 触发异常: %s", e, exc_info=True)
 
@@ -11870,63 +12691,123 @@ class _CanvasEditingMixin:
         return None
 
     def _compute_updated_crop_rect(self, pos, bounds):
-        """根据拖动手柄与比例约束计算新裁剪框（约束在 bounds 内）。"""
+        """根据拖动手柄与比例约束计算新裁剪框：移动时整体夹在图内不变形，锁定比例缩放不越界、不变形。"""
         start = self.crop_drag_start_rect
         h = self.crop_drag_handle
         if start is None or not h:
             return None
-        new_rect = QRect(start)
+        if bounds is None or bounds.width() < CROP_MIN_SIZE or bounds.height() < CROP_MIN_SIZE:
+            return None
 
         if h == 'move':
-            new_rect = start.translated(pos - self.crop_drag_start_pos)
-        else:
-            if 'l' in h:
-                new_rect.setLeft(max(bounds.left(), min(start.right() - CROP_MIN_SIZE, pos.x())))
-            if 'r' in h:
-                new_rect.setRight(min(bounds.right(), max(start.left() + CROP_MIN_SIZE, pos.x())))
-            if 't' in h:
-                new_rect.setTop(max(bounds.top(), min(start.bottom() - CROP_MIN_SIZE, pos.y())))
-            if 'b' in h:
-                new_rect.setBottom(min(bounds.bottom(), max(start.top() + CROP_MIN_SIZE, pos.y())))
+            delta = pos - self.crop_drag_start_pos
+            w = min(start.width(), bounds.width())
+            hh = min(start.height(), bounds.height())
+            max_x = bounds.left() + bounds.width() - w
+            max_y = bounds.top() + bounds.height() - hh
+            nx = max(bounds.left(), min(max_x, start.left() + delta.x()))
+            ny = max(bounds.top(), min(max_y, start.top() + delta.y()))
+            return QRect(nx, ny, w, hh)
 
-            if self.crop_ratio:
-                rw, rh = self.crop_ratio
-                target_ratio = rw / rh
-                if h in ('tl', 'tr', 'bl', 'br'):
-                    if h == 'br':
-                        ax, ay = start.left(), start.top()
-                        new_w = max(CROP_MIN_SIZE, pos.x() - ax)
-                        new_h = int(new_w / target_ratio)
-                        new_rect = QRect(ax, ay, new_w, new_h)
-                    elif h == 'tl':
-                        ax, ay = start.right(), start.bottom()
-                        new_w = max(CROP_MIN_SIZE, ax - pos.x())
-                        new_h = int(new_w / target_ratio)
-                        new_rect = QRect(ax - new_w, ay - new_h, new_w, new_h)
-                    elif h == 'tr':
-                        ax, ay = start.left(), start.bottom()
-                        new_w = max(CROP_MIN_SIZE, pos.x() - ax)
-                        new_h = int(new_w / target_ratio)
-                        new_rect = QRect(ax, ay - new_h, new_w, new_h)
-                    elif h == 'bl':
-                        ax, ay = start.right(), start.top()
-                        new_w = max(CROP_MIN_SIZE, ax - pos.x())
-                        new_h = int(new_w / target_ratio)
-                        new_rect = QRect(ax - new_w, ay, new_w, new_h)
-                elif h in ('t', 'b'):
-                    cx = start.center().x()
-                    new_h = max(CROP_MIN_SIZE, pos.y() - start.top()) if h == 'b' else max(CROP_MIN_SIZE, start.bottom() - pos.y())
-                    new_w = int(new_h * target_ratio)
-                    new_x = cx - new_w // 2
-                    new_y = start.bottom() - new_h if h == 't' else start.top()
-                    new_rect = QRect(new_x, new_y, new_w, new_h)
-                elif h in ('l', 'r'):
-                    cy = start.center().y()
-                    new_w = max(CROP_MIN_SIZE, pos.x() - start.left()) if h == 'r' else max(CROP_MIN_SIZE, start.right() - pos.x())
-                    new_h = int(new_w / target_ratio)
-                    new_x = start.right() - new_w if h == 'l' else start.left()
-                    new_y = cy - new_h // 2
-                    new_rect = QRect(new_x, new_y, new_w, new_h)
+        if self.crop_ratio:
+            rw, rh = self.crop_ratio
+            target_ratio = float(rw) / float(rh)
+
+            def _fit_ratio(desired_w, desired_h, max_w, max_h, prefer_w=True):
+                if max_w < CROP_MIN_SIZE or max_h < CROP_MIN_SIZE:
+                    return None
+                if prefer_w:
+                    w_cap = min(max_w, int(math.floor(max_h * target_ratio)))
+                    w = max(CROP_MIN_SIZE, min(int(round(desired_w)), w_cap))
+                    hh = int(round(w / target_ratio))
+                    if hh < CROP_MIN_SIZE:
+                        hh = CROP_MIN_SIZE
+                        w = int(round(hh * target_ratio))
+                    if hh > max_h:
+                        hh = max_h
+                        w = int(round(hh * target_ratio))
+                    if w > max_w:
+                        w = max_w
+                        hh = int(round(w / target_ratio))
+                else:
+                    h_cap = min(max_h, int(math.floor(max_w / target_ratio)))
+                    hh = max(CROP_MIN_SIZE, min(int(round(desired_h)), h_cap))
+                    w = int(round(hh * target_ratio))
+                    if w < CROP_MIN_SIZE:
+                        w = CROP_MIN_SIZE
+                        hh = int(round(w / target_ratio))
+                    if w > max_w:
+                        w = max_w
+                        hh = int(round(w / target_ratio))
+                    if hh > max_h:
+                        hh = max_h
+                        w = int(round(hh * target_ratio))
+                if w < CROP_MIN_SIZE or hh < CROP_MIN_SIZE or w > max_w or hh > max_h:
+                    return None
+                return w, hh
+
+            b_left, b_top = bounds.left(), bounds.top()
+            b_right_ex = bounds.left() + bounds.width()
+            b_bottom_ex = bounds.top() + bounds.height()
+            s_right_ex = start.left() + start.width()
+            s_bottom_ex = start.top() + start.height()
+
+            if h == 'br':
+                ax, ay = start.left(), start.top()
+                fitted = _fit_ratio(pos.x() - ax, pos.y() - ay, b_right_ex - ax, b_bottom_ex - ay, True)
+                if not fitted:
+                    return None
+                return QRect(ax, ay, fitted[0], fitted[1])
+            elif h == 'tl':
+                ax, ay = s_right_ex, s_bottom_ex
+                fitted = _fit_ratio(ax - pos.x(), ay - pos.y(), ax - b_left, ay - b_top, True)
+                if not fitted:
+                    return None
+                return QRect(ax - fitted[0], ay - fitted[1], fitted[0], fitted[1])
+            elif h == 'tr':
+                ax, ay = start.left(), s_bottom_ex
+                fitted = _fit_ratio(pos.x() - ax, ay - pos.y(), b_right_ex - ax, ay - b_top, True)
+                if not fitted:
+                    return None
+                return QRect(ax, ay - fitted[1], fitted[0], fitted[1])
+            elif h == 'bl':
+                ax, ay = s_right_ex, start.top()
+                fitted = _fit_ratio(ax - pos.x(), pos.y() - ay, ax - b_left, b_bottom_ex - ay, True)
+                if not fitted:
+                    return None
+                return QRect(ax - fitted[0], ay, fitted[0], fitted[1])
+            elif h in ('t', 'b'):
+                cx = start.center().x()
+                max_h = (s_bottom_ex - b_top) if h == 't' else (b_bottom_ex - start.top())
+                desired_h = (s_bottom_ex - pos.y()) if h == 't' else (pos.y() - start.top())
+                fitted = _fit_ratio(0, desired_h, bounds.width(), max_h, prefer_w=False)
+                if not fitted:
+                    return None
+                nw, nh = fitted
+                nx = max(b_left, min(b_right_ex - nw, cx - nw // 2))
+                ny = (s_bottom_ex - nh) if h == 't' else start.top()
+                return QRect(nx, ny, nw, nh)
+            elif h in ('l', 'r'):
+                cy = start.center().y()
+                max_w = (s_right_ex - b_left) if h == 'l' else (b_right_ex - start.left())
+                desired_w = (s_right_ex - pos.x()) if h == 'l' else (pos.x() - start.left())
+                fitted = _fit_ratio(desired_w, 0, max_w, bounds.height(), prefer_w=True)
+                if not fitted:
+                    return None
+                nw, nh = fitted
+                nx = (s_right_ex - nw) if h == 'l' else start.left()
+                ny = max(b_top, min(b_bottom_ex - nh, cy - nh // 2))
+                return QRect(nx, ny, nw, nh)
+
+        new_rect = QRect(start)
+        if 'l' in h:
+            new_rect.setLeft(max(bounds.left(), min(start.right() - CROP_MIN_SIZE, pos.x())))
+        if 'r' in h:
+            new_rect.setRight(min(bounds.right(), max(start.left() + CROP_MIN_SIZE, pos.x())))
+        if 't' in h:
+            new_rect.setTop(max(bounds.top(), min(start.bottom() - CROP_MIN_SIZE, pos.y())))
+        if 'b' in h:
+            new_rect.setBottom(min(bounds.bottom(), max(start.top() + CROP_MIN_SIZE, pos.y())))
 
         new_rect = new_rect.intersected(bounds)
         if new_rect.width() >= CROP_MIN_SIZE and new_rect.height() >= CROP_MIN_SIZE:
@@ -11942,8 +12823,11 @@ class _CanvasEditingMixin:
         return None
 
     def _open_existing_text_edit(self, idx, start_in_text_mode=True, click_global_pos=None):
+        # 先保留包含旧文字的完整撤销快照与原位置，再进入编辑；提交时原位替换，Ctrl+Z 可完整恢复旧文字
+        pre_snapshot = self._snapshot_state() if hasattr(self, '_snapshot_state') else clone_edits(self.edits)
+        original_copy = clone_edits([self.edits[idx]])[0]
         edit = self.edits.pop(idx)
-        self.save_state()
+        self._editing_text_backup = (idx, original_copy, pre_snapshot)
         ob = getattr(self, 'options_bar', None)
         if ob is not None:
             ob.sync_text_options_from_edit(edit)
@@ -11966,16 +12850,18 @@ class _CanvasEditingMixin:
         if not getattr(self, 'inline_editor', None) or not self.inline_editor.isVisible():
             return False
         text = self.inline_editor.text_edit.toPlainText()
-        had_existing = self.inline_editor.active_edit_ref is not None
+        backup = getattr(self, '_editing_text_backup', None)
+        self._editing_text_backup = None
+        had_existing = (backup is not None) or (self.inline_editor.active_edit_ref is not None)
         committed = bool(text.strip())
+
+        new_edit = None
         if committed:
-            if not had_existing:
-                self.save_state()
             rect = self.inline_editor.get_text_rect()
             ob = getattr(self, 'options_bar', None)
             opts = ob.get_text_options() if ob is not None else {}
             font = self.inline_editor.text_edit.font()
-            self.edits.append({
+            new_edit = {
                 'type': 'TEXT',
                 'pos': rect.topLeft(),
                 'rect': rect,
@@ -11990,7 +12876,42 @@ class _CanvasEditingMixin:
                 'bgColor': QColor(opts.get('bgColor', self.inline_editor.bg_color)),
                 'user_width': self.inline_editor.user_width,
                 'user_height': self.inline_editor.user_height,
-            })
+            }
+
+        if backup is not None:
+            orig_idx, orig_edit, pre_snapshot = backup
+            insert_idx = max(0, min(orig_idx, len(self.edits)))
+            changed = (
+                (not committed)
+                or new_edit['text'] != orig_edit.get('text')
+                or new_edit['pos'] != orig_edit.get('pos')
+                or new_edit['rect'] != orig_edit.get('rect')
+                or new_edit['color'] != orig_edit.get('color')
+                or new_edit['fontFamily'] != orig_edit.get('fontFamily')
+                or new_edit['fontSize'] != orig_edit.get('fontSize')
+                or new_edit['bold'] != orig_edit.get('bold')
+                or new_edit['italic'] != orig_edit.get('italic')
+                or new_edit['bgEnabled'] != orig_edit.get('bgEnabled')
+                or new_edit['bgColor'] != orig_edit.get('bgColor')
+                or new_edit['user_width'] != orig_edit.get('user_width')
+                or new_edit['user_height'] != orig_edit.get('user_height')
+            )
+            if changed:
+                self.undo_stack.append(pre_snapshot)
+                self.redo_stack.clear()
+                if hasattr(self, 'update_undo_redo_states'):
+                    self.update_undo_redo_states()
+                if hasattr(self, '_notify_editor_state_changed'):
+                    self._notify_editor_state_changed()
+                if committed:
+                    self.edits.insert(insert_idx, new_edit)
+            else:
+                self.edits.insert(insert_idx, orig_edit)
+        elif committed:
+            if not had_existing:
+                self.save_state()
+            self.edits.append(new_edit)
+
         self.inline_editor.active_edit_ref = None
         self.inline_editor.hide()
         if self.isVisible():
@@ -12824,27 +13745,28 @@ class EditableImageLabel(_CanvasEditingMixin, QLabel):
         self.exit_crop_mode()
 
     def set_crop_ratio(self, ratio):
-        """设置裁剪比例约束，ratio=None 自由，ratio=(w,h) 固定比例"""
+        """设置裁剪比例约束，ratio=None 自由，ratio=(w,h) 固定比例（严格保比例并夹在图内）"""
         self.crop_ratio = ratio
         if ratio and self.crop_rect:
             rw, rh = ratio
-            target_ratio = rw / rh
+            target_ratio = float(rw) / float(rh)
+            bounds = self.base_pixmap.rect()
             cx = self.crop_rect.center().x()
             cy = self.crop_rect.center().y()
-            new_w = self.crop_rect.width()
-            new_h = int(new_w / target_ratio)
-            pm = self.base_pixmap
-            if cy - new_h // 2 < 0 or cy + new_h // 2 > pm.height():
-                new_h = self.crop_rect.height()
-                new_w = int(new_h * target_ratio)
-            new_x = cx - new_w // 2
-            new_y = cy - new_h // 2
-            new_rect = QRect(new_x, new_y, new_w, new_h).intersected(pm.rect())
-            if new_rect.width() >= CROP_MIN_SIZE and new_rect.height() >= CROP_MIN_SIZE:
-                self.crop_rect = new_rect
-                if hasattr(self.toolbar_ref, 'crop_toolbar') and self.toolbar_ref.crop_toolbar:
-                    self.toolbar_ref.crop_toolbar.update_size(self.crop_rect.width(), self.crop_rect.height())
-                self.update()
+            max_w, max_h = bounds.width(), bounds.height()
+            new_w = min(self.crop_rect.width(), max_w, int(math.floor(max_h * target_ratio)))
+            new_h = int(round(new_w / target_ratio))
+            if new_h > max_h:
+                new_h = max_h
+                new_w = int(round(new_h * target_ratio))
+            if new_w < CROP_MIN_SIZE or new_h < CROP_MIN_SIZE:
+                return
+            new_x = max(bounds.left(), min(bounds.left() + max_w - new_w, cx - new_w // 2))
+            new_y = max(bounds.top(), min(bounds.top() + max_h - new_h, cy - new_h // 2))
+            self.crop_rect = QRect(new_x, new_y, new_w, new_h)
+            if hasattr(self.toolbar_ref, 'crop_toolbar') and self.toolbar_ref.crop_toolbar:
+                self.toolbar_ref.crop_toolbar.update_size(self.crop_rect.width(), self.crop_rect.height())
+            self.update()
 
     def _update_crop_rect(self, pos):
         """根据拖动手柄更新裁剪框"""
@@ -13687,14 +14609,35 @@ class ImageEditorDialog(QDialog):
         if self in ImageEditorDialog._active_editors:
             ImageEditorDialog._active_editors.remove(self)
 
+    def _cancel_editor_ocr_workers(self):
+        w = getattr(self, "ocr_worker", None)
+        if w is not None:
+            try:
+                w.cancel()
+                w.ocr_done.disconnect()
+            except Exception:
+                pass
+            self.ocr_worker = None
+        for ow in list(getattr(self, "_ocr_workers", [])):
+            try:
+                ow.cancel()
+                ow.doc_ready.disconnect()
+                ow.ocr_done.disconnect()
+            except Exception:
+                pass
+        if hasattr(self, "_ocr_workers"):
+            self._ocr_workers.clear()
+
     def done(self, result):
         self._editor_closed = True
+        self._cancel_editor_ocr_workers()
         self._temp_hidden_for_capture = False
         self._unregister_editor()
         super().done(result)
 
     def closeEvent(self, event):
         self._editor_closed = True
+        self._cancel_editor_ocr_workers()
         self._temp_hidden_for_capture = False
         self._unregister_editor()
         super().closeEvent(event)
@@ -13980,6 +14923,7 @@ class ImageEditorDialog(QDialog):
                 dlg = OcrResultDialog(
                     text, self, detected_codes=codes,
                     source_image=final_img.toImage(),
+                    auto_translate=True,
                 )
                 exec_dialog_nonmodal(dlg)
             else:
@@ -13992,21 +14936,34 @@ class ImageEditorDialog(QDialog):
     def process_ocr(self, pixmap):
         if self._ocr_busy:
             return
+        old = getattr(self, "ocr_worker", None)
+        if old is not None:
+            try:
+                old.cancel()
+                old.ocr_done.disconnect()
+            except Exception:
+                pass
+            self.ocr_worker = None
         self._set_ocr_busy(True)
         ocr_img = pixmap.toImage()
-        self.ocr_worker = OcrWorker(ocr_img, use_ai=load_settings().get("use_ai_ocr", False))
-        self.ocr_worker.ocr_done.connect(self.show_ocr_result)
-        self.ocr_worker.start()
+        worker = OcrWorker(ocr_img, use_ai=load_settings().get("use_ai_ocr", False))
+        self.ocr_worker = worker
+        worker.ocr_done.connect(lambda text, _w=worker: self.show_ocr_result(text, _w))
+        worker.start()
 
-    def show_ocr_result(self, text):
+    def show_ocr_result(self, text, worker=None):
         if getattr(self, "_editor_closed", False):
             return
+        if worker is not None and worker is not getattr(self, "ocr_worker", None):
+            return
+        active_w = worker if worker is not None else getattr(self, "ocr_worker", None)
+        self.ocr_worker = None
         self._set_ocr_busy(False)
         self.btn_ocr.setChecked(self.current_tool == 'OCR')
-        codes = getattr(self.ocr_worker, "detected_codes", []) if hasattr(self, "ocr_worker") and self.ocr_worker else []
-        doc = getattr(self.ocr_worker, "ocr_doc", None) if hasattr(self, "ocr_worker") and self.ocr_worker else None
-        src_img = getattr(self.ocr_worker, "image", None) if hasattr(self, "ocr_worker") and self.ocr_worker else None
-        warn = getattr(self.ocr_worker, "ocr_warning", "") if hasattr(self, "ocr_worker") and self.ocr_worker else ""
+        codes = getattr(active_w, "detected_codes", []) if active_w else []
+        doc = getattr(active_w, "ocr_doc", None) if active_w else None
+        src_img = getattr(active_w, "image", None) if active_w else None
+        warn = getattr(active_w, "ocr_warning", "") if active_w else ""
         if not text and not codes:
             QMessageBox.information(self, "OCR 结果", "未能识别到文字或二维码，请重试。")
         else:
@@ -14303,7 +15260,38 @@ class CaptureHistoryManager:
         os.makedirs(HISTORY_DIR, exist_ok=True)
         self.max_items = 100
         self.items = []
+        self.last_error = ""
+        self._delete_listeners = []
         self._load_index()
+
+    def register_delete_listener(self, callback):
+        if callback and callback not in self._delete_listeners:
+            self._delete_listeners.append(callback)
+
+    def _notify_deleted(self, deleted_ids=None, clear_all=False, deleted_digests=None):
+        for cb in list(self._delete_listeners):
+            try:
+                cb(history_ids=deleted_ids, clear_all=clear_all, img_digests=deleted_digests)
+            except Exception as e:
+                logging.warning("通知历史删除监听器失败: %s", e)
+
+    @staticmethod
+    def _is_within_history_dir(path):
+        if not path:
+            return False
+        try:
+            base = os.path.abspath(HISTORY_DIR)
+            target = os.path.abspath(path)
+            return os.path.commonpath([base, target]) == base and target != base
+        except (ValueError, OSError):
+            return False
+
+    def _safe_remove_history_file(self, path):
+        if path and self._is_within_history_dir(path) and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError as e:
+                logging.debug("清理历史截图文件失败: %s", e)
 
     def _load_index(self):
         try:
@@ -14316,26 +15304,49 @@ class CaptureHistoryManager:
             logging.warning("读取截图历史索引失败: %s", e)
             self.items = []
 
-    def _save_index(self):
+    def _save_index(self, items_to_save=None):
+        self.last_error = ""
         try:
-            with open(HISTORY_INDEX_FILE, 'w', encoding='utf-8') as f:
-                json.dump(self.items, f, ensure_ascii=False, indent=2)
+            payload = self.items if items_to_save is None else items_to_save
+            _atomic_write_json(HISTORY_INDEX_FILE, payload)
+            return True
         except Exception as e:
+            self.last_error = str(e)
             logging.warning("保存截图历史索引失败: %s", e)
+            return False
+
+    @staticmethod
+    def _compute_pixmap_digest(pixmap):
+        try:
+            img = pixmap.toImage().convertToFormat(QImage.Format_RGB888)
+            ptr = img.bits()
+            ptr.setsize(img.byteCount())
+            return f"{img.width()}x{img.height()}:{hashlib.md5(ptr.asstring(img.byteCount())).hexdigest()}"
+        except Exception:
+            return ""
 
     def add_capture(self, pixmap, title="截图"):
+        self.last_error = ""
         if pixmap is None or pixmap.isNull():
+            self.last_error = "截图数据为空"
             return None
+        filepath = ""
+        thumb_path = ""
         try:
-            ts_str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
+            os.makedirs(HISTORY_DIR, exist_ok=True)
+            ts_str = f"{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:19]}_{uuid.uuid4().hex[:6]}"
             filename = f"cap_{ts_str}.png"
             filepath = os.path.join(HISTORY_DIR, filename)
-            pixmap.save(filepath, "PNG")
+            ok_main, err_main = _atomic_save_pixmap(pixmap, filepath, "PNG")
+            if not ok_main:
+                raise OSError(f"保存历史原图失败: {err_main}")
 
             thumb_filename = f"thumb_{ts_str}.png"
             thumb_path = os.path.join(HISTORY_DIR, thumb_filename)
             thumb = pixmap.scaled(220, 150, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            thumb.save(thumb_path, "PNG")
+            ok_thumb, err_thumb = _atomic_save_pixmap(thumb, thumb_path, "PNG")
+            if not ok_thumb:
+                raise OSError(f"保存历史缩略图失败: {err_thumb}")
 
             item = {
                 'id': ts_str,
@@ -14344,51 +15355,61 @@ class CaptureHistoryManager:
                 'thumb_path': thumb_path,
                 'width': pixmap.width(),
                 'height': pixmap.height(),
+                'img_digest': self._compute_pixmap_digest(pixmap),
                 'time_str': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 'timestamp': time.time()
             }
-            self.items.insert(0, item)
 
-            while len(self.items) > self.max_items:
-                old = self.items.pop()
-                try:
-                    if os.path.exists(old.get('filepath', '')):
-                        os.remove(old['filepath'])
-                    if os.path.exists(old.get('thumb_path', '')):
-                        os.remove(old['thumb_path'])
-                except OSError as e:
-                    logging.debug("清理旧历史截图文件失败: %s", e)
+            # 先计算新列表并原子持久化索引；未确认存好前绝不淘汰任何旧图
+            candidate = [item] + list(self.items)
+            kept = candidate[:self.max_items]
+            evicted = candidate[self.max_items:]
 
-            self._save_index()
+            if not self._save_index(kept):
+                raise OSError(self.last_error or "写入历史索引失败")
+
+            self.items = kept
+            for old in evicted:
+                self._safe_remove_history_file(old.get('filepath', ''))
+                self._safe_remove_history_file(old.get('thumb_path', ''))
             return item
         except Exception as e:
+            self.last_error = str(e)
+            self._safe_remove_history_file(filepath)
+            self._safe_remove_history_file(thumb_path)
             logging.error("保存截图历史失败: %s", e, exc_info=True)
             return None
 
     def delete_item(self, item_id):
+        self.last_error = ""
         item = next((it for it in self.items if it.get('id') == item_id), None)
-        if item:
-            self.items.remove(item)
-            try:
-                if os.path.exists(item.get('filepath', '')):
-                    os.remove(item['filepath'])
-                if os.path.exists(item.get('thumb_path', '')):
-                    os.remove(item['thumb_path'])
-            except Exception:
-                pass
-            self._save_index()
+        if not item:
+            return True
+        prev_items = list(self.items)
+        new_items = [it for it in self.items if it.get('id') != item_id]
+        if not self._save_index(new_items):
+            self.items = prev_items
+            return False
+        self.items = new_items
+        self._safe_remove_history_file(item.get('filepath', ''))
+        self._safe_remove_history_file(item.get('thumb_path', ''))
+        digests = {item.get('img_digest')} if item.get('img_digest') else None
+        self._notify_deleted(deleted_ids={item_id}, clear_all=False, deleted_digests=digests)
+        return True
 
     def clear_all(self):
-        for item in self.items:
-            try:
-                if os.path.exists(item.get('filepath', '')):
-                    os.remove(item['filepath'])
-                if os.path.exists(item.get('thumb_path', '')):
-                    os.remove(item['thumb_path'])
-            except Exception:
-                pass
+        self.last_error = ""
+        old_items = list(self.items)
+        if not self._save_index([]):
+            return False
+        deleted_ids = {it.get('id') for it in old_items if it.get('id')}
+        deleted_digests = {it.get('img_digest') for it in old_items if it.get('img_digest')}
         self.items.clear()
-        self._save_index()
+        for item in old_items:
+            self._safe_remove_history_file(item.get('filepath', ''))
+            self._safe_remove_history_file(item.get('thumb_path', ''))
+        self._notify_deleted(deleted_ids=deleted_ids, clear_all=True, deleted_digests=deleted_digests)
+        return True
 
 
 class _HistoryImagePreviewDialog(QDialog):
@@ -15263,13 +16284,17 @@ class HistoryDialog(QDialog):
                 save_image_dialog(self, pix, default_prefix="history")
 
     def _delete_item(self, item):
-        self.mgr.delete_item(item.get('id'))
+        if not self.mgr.delete_item(item.get('id')):
+            QMessageBox.warning(self, "删除失败", f"无法删除历史记录，原文件已保留：\n{self.mgr.last_error}")
+            return
         self.populate_cards()
 
     def on_clear_all(self):
         ret = QMessageBox.question(self, "确认清空", "确定要清空所有截图历史记录和本地文件吗？", QMessageBox.Yes | QMessageBox.No)
         if ret == QMessageBox.Yes:
-            self.mgr.clear_all()
+            if not self.mgr.clear_all():
+                QMessageBox.warning(self, "清空失败", f"无法清空历史记录，原文件已保留：\n{self.mgr.last_error}")
+                return
             self.populate_cards()
 
     def _emit_really_closed(self):
@@ -15511,6 +16536,26 @@ class UpdateInfo:
         self.version_tuple = parse_version_tuple(self.version)
 
 
+class UpdateAssetMissingError(RuntimeError):
+    """发布版本存在，但缺少适配当前安装形态的更新包附件。"""
+    pass
+
+
+class UpdateTimeoutError(RuntimeError):
+    """检查更新请求超时。"""
+    pass
+
+
+def _is_timeout_exception(exc):
+    if isinstance(exc, (TimeoutError, UpdateTimeoutError)):
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, TimeoutError):
+        return True
+    msg = f"{exc} {reason or ''}".lower()
+    return ("timed out" in msg) or ("timeout" in msg)
+
+
 def _parse_latest_json(data):
     version = data.get("version") or data.get("tag") or data.get("tag_name") or ""
     version = str(version).lstrip("vV")
@@ -15521,20 +16566,22 @@ def _parse_latest_json(data):
     zip_url = data.get("zip_url") or zip_asset.get("url") or ""
     exe_url = data.get("asset_url") or asset.get("url") or data.get("url") or ""
 
-    if _is_onedir_frozen() and zip_url:
+    if _is_onedir_frozen():
+        if not zip_url:
+            raise UpdateAssetMissingError(f"发现新版本 v{version}，但发布清单缺少目录版 .zip 更新包附件。")
         asset_url = zip_url
         asset_name = data.get("zip_name") or zip_asset.get("name") or f"Capture-v{version}-Windows.zip"
         size = data.get("zip_size") or zip_asset.get("size") or 0
         sha256 = data.get("zip_sha256") or zip_asset.get("sha256") or ""
     else:
         asset_url = exe_url or zip_url
+        if not asset_url:
+            raise UpdateAssetMissingError(f"发现版本 v{version}，但发布清单缺少可下载的安装包附件。")
         default_name = f"Capture-v{version}-Windows.zip" if str(asset_url).lower().split("?")[0].endswith(".zip") else "Capture.exe"
         asset_name = asset.get("name") or data.get("asset_name") or default_name
         size = data.get("size") or asset.get("size") or 0
         sha256 = data.get("sha256") or asset.get("sha256") or ""
 
-    if not asset_url:
-        return None
     return UpdateInfo(
         version,
         data.get("tag") or f"v{version}",
@@ -15564,9 +16611,18 @@ def _parse_release_json(data):
             exe_asset = item
         elif name_l.endswith(".zip") and "capture" in name_l and zip_asset is None:
             zip_asset = item
-    asset = (zip_asset or exe_asset) if _is_onedir_frozen() else (exe_asset or zip_asset)
-    if asset is None:
-        return None
+    if _is_onedir_frozen():
+        asset = zip_asset
+        if asset is None:
+            if parse_version_tuple(version) > parse_version_tuple(APP_VERSION):
+                raise UpdateAssetMissingError(f"发现新版本 v{version}，但 GitHub Release 缺少目录版 .zip 附件。")
+            return None
+    else:
+        asset = exe_asset or zip_asset
+        if asset is None:
+            if parse_version_tuple(version) > parse_version_tuple(APP_VERSION):
+                raise UpdateAssetMissingError(f"发现新版本 v{version}，但 GitHub Release 缺少可下载的 .zip/.exe 附件。")
+            return None
     return UpdateInfo(
         version,
         tag,
@@ -15580,37 +16636,74 @@ def _parse_release_json(data):
     )
 
 
-def fetch_latest_update():
-    # GitHub API 通常 1 秒内返回；先走 API，失败/限流再回退 latest.json 资产
+def fetch_latest_update_status():
+    """检查更新并严格区分结果状态：update_available / up_to_date / asset_missing / timeout / error。"""
     api_error = None
+    api_timeout = False
     try:
         data = _http_get_json(GITHUB_API_LATEST, timeout=6)
         info = _parse_release_json(data)
         if info is None:
-            return None
-        return info if info.version_tuple > parse_version_tuple(APP_VERSION) else None
+            tag_ver = str(data.get("tag_name") or "").lstrip("vV")
+            if tag_ver and parse_version_tuple(tag_ver) <= parse_version_tuple(APP_VERSION):
+                return {"status": "up_to_date", "info": None, "message": f"当前已是最新版本 v{APP_VERSION}。"}
+            return {"status": "asset_missing", "info": None, "message": "最新发布页缺少可用的安装包附件，请前往 Releases 页面查看。"}
+        if info.version_tuple > parse_version_tuple(APP_VERSION):
+            return {"status": "update_available", "info": info, "message": ""}
+        return {"status": "up_to_date", "info": None, "message": f"当前已是最新版本 v{APP_VERSION}。"}
+    except UpdateAssetMissingError as e:
+        return {"status": "asset_missing", "info": None, "message": str(e)}
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            return None
-        api_error = f"HTTP {e.code}"
+            api_error = "未找到已发布的版本记录 (HTTP 404)"
+        else:
+            api_error = f"HTTP {e.code}"
     except Exception as e:
+        api_timeout = _is_timeout_exception(e)
         api_error = str(e)
 
     logging.warning("GitHub API 检查失败，尝试 latest.json: %s", api_error)
+    json_timeout = False
     try:
         data = _http_get_json(GITHUB_LATEST_JSON, timeout=4)
         info = _parse_latest_json(data)
         if info is not None:
-            return info if info.version_tuple > parse_version_tuple(APP_VERSION) else None
+            if info.version_tuple > parse_version_tuple(APP_VERSION):
+                return {"status": "update_available", "info": info, "message": ""}
+            return {"status": "up_to_date", "info": None, "message": f"当前已是最新版本 v{APP_VERSION}。"}
+        return {"status": "asset_missing", "info": None, "message": "latest.json 缺少有效版本或安装包信息。"}
+    except UpdateAssetMissingError as e:
+        return {"status": "asset_missing", "info": None, "message": str(e)}
+    except urllib.error.HTTPError as e:
+        logging.warning("读取 latest.json 失败: HTTP %s", e.code)
+        if e.code == 404 and api_error and "404" in api_error:
+            return {"status": "asset_missing", "info": None, "message": "GitHub Releases 暂无公开发布或发布附件缺失 (HTTP 404)。"}
     except Exception as e:
+        json_timeout = _is_timeout_exception(e)
         logging.warning("读取 latest.json 失败: %s", e)
 
-    if api_error:
-        raise RuntimeError(f"无法检查更新：{api_error}")
-    return None
+    if api_timeout or json_timeout:
+        return {"status": "timeout", "info": None, "message": "连接 GitHub 检查更新超时，请检查网络或代理后重试。"}
+    return {"status": "error", "info": None, "message": f"无法检查更新：{api_error or '未知网络错误'}"}
+
+
+def fetch_latest_update():
+    """兼容旧接口：返回 UpdateInfo / None，超时、缺附件或异常时抛出明确错误。"""
+    res = fetch_latest_update_status()
+    st = res["status"]
+    if st == "update_available":
+        return res["info"]
+    if st == "up_to_date":
+        return None
+    if st == "asset_missing":
+        raise UpdateAssetMissingError(res["message"])
+    if st == "timeout":
+        raise UpdateTimeoutError(res["message"])
+    raise RuntimeError(res["message"])
+
 
 class UpdateChecker(QThread):
-    checked = pyqtSignal(object, str)
+    checked = pyqtSignal(str, object, str)
 
     def __init__(self, manual=False, parent=None):
         super().__init__(parent)
@@ -15618,7 +16711,11 @@ class UpdateChecker(QThread):
 
     def run(self):
         try:
-            self.checked.emit(fetch_latest_update(), "")
+            res = fetch_latest_update_status()
+            self.checked.emit(res["status"], res["info"], res["message"])
+        except Exception as e:
+            st = "timeout" if _is_timeout_exception(e) else "error"
+            self.checked.emit(st, None, str(e))
         except Exception as e:
             self.checked.emit(None, str(e))
 
@@ -15640,8 +16737,18 @@ class UpdateDownloadWorker(QThread):
         part_path = ""
         try:
             os.makedirs(UPDATE_DIR, exist_ok=True)
+            expected_sha = str(self.info.sha256 or "").lower().replace("sha256:", "").strip()
+            if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+                raise RuntimeError("发布信息缺少有效的 SHA256 校验摘要，为确保安全已停止自动更新。")
             hint = str(self.info.asset_name or self.info.asset_url or "").lower().split("?")[0]
-            ext = ".zip" if hint.endswith(".zip") else ".exe"
+            if hint.endswith(".zip"):
+                ext = ".zip"
+            elif hint.endswith(".exe"):
+                ext = ".exe"
+            else:
+                raise RuntimeError("更新包格式不受支持（仅支持 .zip 或 .exe）")
+            if _is_onedir_frozen() and ext != ".zip":
+                raise RuntimeError("当前为目录版安装，仅支持目录版 .zip 更新包，已拒绝格式不匹配的更新。")
             filename = f"Capture-{self.info.version}{ext}"
             final_path = os.path.join(UPDATE_DIR, filename)
             part_path = final_path + ".part"
@@ -15689,10 +16796,24 @@ class UpdateDownloadWorker(QThread):
             if self._cancelled:
                 raise RuntimeError("已取消下载")
             actual_sha = digest.hexdigest().lower()
-            if self.info.sha256 and actual_sha != self.info.sha256:
+            if actual_sha != expected_sha:
                 raise RuntimeError("安装包 SHA256 校验失败，已删除下载文件")
             if self.info.size and os.path.getsize(part_path) != self.info.size:
                 raise RuntimeError("安装包大小校验失败，已删除下载文件")
+            # 严格区分 ZIP 与 EXE，避免把损坏包或错格式文件交给更新器
+            import zipfile as _zf
+            if ext == ".zip":
+                if not _zf.is_zipfile(part_path):
+                    raise RuntimeError("下载的 .zip 安装包不是有效的压缩文件，已删除")
+                with _zf.ZipFile(part_path, "r") as zf:
+                    if zf.testzip() is not None:
+                        raise RuntimeError("下载的 .zip 安装包结构损坏，已删除")
+            else:
+                if _zf.is_zipfile(part_path):
+                    raise RuntimeError("下载的 .exe 更新包实际为压缩文件，格式不匹配，已删除")
+                with open(part_path, "rb") as _ef:
+                    if _ef.read(2) != b"MZ":
+                        raise RuntimeError("下载的 .exe 更新包不是有效的 Windows 可执行文件，已删除")
             os.replace(part_path, final_path)
             part_path = ""
             self.done.emit(final_path)
@@ -16540,7 +17661,16 @@ class SettingsDialog(QDialog):
         self.cb_ai_ocr = CodexSwitch()
         card_ocr.add_row("启用 AI 多模态识图", "开启后优先使用所选视觉大模型识别复杂排版、公式与代码片段", self.cb_ai_ocr)
         self.cb_ocr_sea_langs = CodexSwitch()
-        card_ocr.add_row("启用东南亚语言扩展 (泰语/菲律宾语)", "默认仅使用中英引擎防误识；需离线识别泰文或菲律宾文时再开启", self.cb_ocr_sea_langs)
+        card_ocr.add_row("启用东南亚语言扩展 (泰/越/菲)", "默认仅使用中英引擎防误识；需离线识别泰文、越南文或菲律宾文时开启", self.cb_ocr_sea_langs)
+
+        self.combo_ocr_lang_mode = CodexComboBox()
+        self.combo_ocr_lang_mode.setFixedWidth(220)
+        self.combo_ocr_lang_mode.addItem("自动 (中英优先)", "auto")
+        self.combo_ocr_lang_mode.addItem("东南亚多语扩展 (中/英/泰/越/菲)", "sea")
+        self.combo_ocr_lang_mode.addItem("手动优先：泰语 (tha)", "tha")
+        self.combo_ocr_lang_mode.addItem("手动优先：越南语 (vie)", "vie")
+        self.combo_ocr_lang_mode.addItem("手动优先：菲律宾语 (fil)", "fil")
+        card_ocr.add_row("本地 OCR 语言模式", "手动选泰语或越南语时直接优先采用对应语言包，不依赖低置信度触发", self.combo_ocr_lang_mode)
 
         self.combo_ocr_provider = CodexComboBox()
         self.combo_ocr_provider.setFixedWidth(220)
@@ -16559,9 +17689,13 @@ class SettingsDialog(QDialog):
 
         self.input_ocr_url = QLineEdit()
         self.input_ocr_url.setFixedWidth(240)
-        self.input_ocr_url.setPlaceholderText("留空使用官方默认地址")
+        self.input_ocr_url.setPlaceholderText("留空使用官方默认地址 (仅限 HTTPS 或本机)")
         self.input_ocr_url.textChanged.connect(lambda txt: self._sync_shared_provider_field("url", "ocr", txt))
-        card_ocr.add_row("自定义接口地址 (可选)", "用于中转代理或兼容接口（填 Base URL 或完整端点）", self.input_ocr_url)
+        card_ocr.add_row("自定义接口地址 (可选)", "默认仅允许 HTTPS，显式本机地址 (localhost/127.0.0.1/::1) 例外", self.input_ocr_url)
+
+        custom_key_ocr_wrap, self.input_ocr_custom_key = self._make_secret_key_input("仅用于自定义地址的独立 API Key")
+        self.input_ocr_custom_key.textChanged.connect(lambda txt: self._sync_shared_provider_field("custom_key", "ocr", txt))
+        card_ocr.add_row("自定义端点 API Key", "仅在填写自定义地址时使用，绝不自动携带其他服务商密钥", custom_key_ocr_wrap)
         p2_lay.addWidget(card_ocr)
 
         self._add_section_label(p2_lay, "AI 大模型智能翻译")
@@ -16586,9 +17720,13 @@ class SettingsDialog(QDialog):
 
         self.input_trans_url = QLineEdit()
         self.input_trans_url.setFixedWidth(240)
-        self.input_trans_url.setPlaceholderText("留空使用官方默认地址")
+        self.input_trans_url.setPlaceholderText("留空使用官方默认地址 (仅限 HTTPS 或本机)")
         self.input_trans_url.textChanged.connect(lambda txt: self._sync_shared_provider_field("url", "trans", txt))
-        card_trans.add_row("自定义接口地址 (可选)", "用于中转代理或 OpenAI 兼容端点（留空走官方地址）", self.input_trans_url)
+        card_trans.add_row("自定义接口地址 (可选)", "默认仅允许 HTTPS，显式本机地址 (localhost/127.0.0.1/::1) 例外", self.input_trans_url)
+
+        custom_key_trans_wrap, self.input_trans_custom_key = self._make_secret_key_input("仅用于自定义地址的独立 API Key")
+        self.input_trans_custom_key.textChanged.connect(lambda txt: self._sync_shared_provider_field("custom_key", "trans", txt))
+        card_trans.add_row("自定义端点 API Key", "仅在填写自定义地址时使用，绝不自动携带其他服务商密钥", custom_key_trans_wrap)
 
         self.combo_trans_display = CodexComboBox()
         self.combo_trans_display.setFixedWidth(220)
@@ -16604,12 +17742,22 @@ class SettingsDialog(QDialog):
             return
         src_pid = self._cur_ocr_provider if source_role == "ocr" else self._cur_trans_provider
         dst_pid = self._cur_trans_provider if source_role == "ocr" else self._cur_ocr_provider
-        buf = self._ai_keys_buf if field_kind == "key" else self._ai_urls_buf
+        if field_kind == "key":
+            buf = self._ai_keys_buf
+        elif field_kind == "custom_key":
+            buf = self._ai_custom_keys_buf
+        else:
+            buf = self._ai_urls_buf
         buf[src_pid] = text.strip()
         if src_pid == dst_pid:
             self._syncing_ai_fields = True
             try:
-                target_edit = (self.input_trans_key if source_role == "ocr" else self.input_ocr_key) if field_kind == "key" else (self.input_trans_url if source_role == "ocr" else self.input_ocr_url)
+                if field_kind == "key":
+                    target_edit = self.input_trans_key if source_role == "ocr" else self.input_ocr_key
+                elif field_kind == "custom_key":
+                    target_edit = self.input_trans_custom_key if source_role == "ocr" else self.input_ocr_custom_key
+                else:
+                    target_edit = self.input_trans_url if source_role == "ocr" else self.input_ocr_url
                 if target_edit.text() != text:
                     target_edit.setText(text)
             finally:
@@ -16621,6 +17769,7 @@ class SettingsDialog(QDialog):
         self._ai_keys_buf[pid] = self.input_ocr_key.text().strip()
         self._ai_ocr_models_buf[pid] = self.input_ocr_model.text().strip()
         self._ai_urls_buf[pid] = self.input_ocr_url.text().strip()
+        self._ai_custom_keys_buf[pid] = self.input_ocr_custom_key.text().strip()
 
     def _apply_ocr_provider_inputs(self, pid):
         spec = AI_PROVIDER_SPECS.get(pid) or AI_PROVIDER_SPECS["zhipu"]
@@ -16631,6 +17780,7 @@ class SettingsDialog(QDialog):
             self.input_ocr_model.setPlaceholderText(spec.get("ocr_model_placeholder", ""))
             self.input_ocr_model.setText(self._ai_ocr_models_buf.get(pid, spec.get("default_ocr_model", "")))
             self.input_ocr_url.setText(self._ai_urls_buf.get(pid, ""))
+            self.input_ocr_custom_key.setText(self._ai_custom_keys_buf.get(pid, ""))
         finally:
             self._syncing_ai_fields = False
 
@@ -16640,6 +17790,7 @@ class SettingsDialog(QDialog):
         self._ai_keys_buf[pid] = self.input_trans_key.text().strip()
         self._ai_trans_models_buf[pid] = self.input_trans_model.text().strip()
         self._ai_urls_buf[pid] = self.input_trans_url.text().strip()
+        self._ai_custom_keys_buf[pid] = self.input_trans_custom_key.text().strip()
 
     def _apply_trans_provider_inputs(self, pid):
         spec = AI_PROVIDER_SPECS.get(pid) or AI_PROVIDER_SPECS["volc"]
@@ -16650,6 +17801,7 @@ class SettingsDialog(QDialog):
             self.input_trans_model.setPlaceholderText(spec.get("trans_model_placeholder", ""))
             self.input_trans_model.setText(self._ai_trans_models_buf.get(pid, spec.get("default_trans_model", "")))
             self.input_trans_url.setText(self._ai_urls_buf.get(pid, ""))
+            self.input_trans_custom_key.setText(self._ai_custom_keys_buf.get(pid, ""))
         finally:
             self._syncing_ai_fields = False
 
@@ -16851,13 +18003,18 @@ class SettingsDialog(QDialog):
         custom_urls = s.get("ai_custom_base_urls") or {}
         if not isinstance(custom_urls, dict):
             custom_urls = {}
+        custom_keys = s.get("ai_custom_api_keys") or {}
+        if not isinstance(custom_keys, dict):
+            custom_keys = {}
         self._ai_keys_buf = {}
+        self._ai_custom_keys_buf = {}
         self._ai_ocr_models_buf = {}
         self._ai_trans_models_buf = {}
         self._ai_urls_buf = {}
         for pid, spec in AI_PROVIDER_SPECS.items():
             self._ai_keys_buf[pid] = str(s.get(spec["key_setting"], "") or "").strip()
             self._ai_urls_buf[pid] = str(custom_urls.get(pid, "") or "").strip()
+            self._ai_custom_keys_buf[pid] = str(custom_keys.get(pid, "") or "").strip()
             if spec.get("ocr_model_setting"):
                 self._ai_ocr_models_buf[pid] = str(s.get(spec["ocr_model_setting"], spec.get("default_ocr_model", "")) or "").strip()
             if spec.get("trans_model_setting"):
@@ -16873,6 +18030,12 @@ class SettingsDialog(QDialog):
         self._apply_ocr_provider_inputs(ocr_pid)
         self.cb_ai_ocr.setChecked(bool(s.get("use_ai_ocr", False)))
         self.cb_ocr_sea_langs.setChecked(bool(s.get("ocr_enable_sea_langs", False)))
+        ocr_lang_mode = str(s.get("ocr_lang_mode", "auto") or "auto").strip().lower()
+        if ocr_lang_mode == "auto" and bool(s.get("ocr_enable_sea_langs", False)):
+            ocr_lang_mode = "sea"
+        idx_olm = self.combo_ocr_lang_mode.findData(ocr_lang_mode)
+        if idx_olm >= 0:
+            self.combo_ocr_lang_mode.setCurrentIndex(idx_olm)
 
         trans_pid = str(s.get("ai_trans_provider") or "volc").strip()
         if trans_pid not in AI_TRANS_PROVIDER_ORDER:
@@ -16994,7 +18157,17 @@ class SettingsDialog(QDialog):
         self._flush_ocr_provider_inputs(self._cur_ocr_provider)
         self._flush_trans_provider_inputs(self._cur_trans_provider)
 
-        clean_urls = {pid: url for pid, url in self._ai_urls_buf.items() if url}
+        clean_urls = {}
+        for pid, url in self._ai_urls_buf.items():
+            if not url:
+                continue
+            ok_u, res_u = validate_custom_api_url(url)
+            if not ok_u:
+                pname = AI_PROVIDER_SPECS.get(pid, {}).get("name", pid)
+                QMessageBox.warning(self, "自定义 API 地址无效", f"{pname} 的自定义接口地址无效：\n{res_u}")
+                return
+            clean_urls[pid] = res_u
+        clean_custom_keys = {pid: key for pid, key in self._ai_custom_keys_buf.items() if key}
         new_settings = {
             "default_save_dir": self.input_save_dir.text().strip(),
             "auto_save_enabled": self.cb_auto_save.isChecked(),
@@ -17010,9 +18183,11 @@ class SettingsDialog(QDialog):
             "ai_ocr_provider": self._cur_ocr_provider,
             "ai_trans_provider": self._cur_trans_provider,
             "ai_custom_base_urls": clean_urls,
+            "ai_custom_api_keys": clean_custom_keys,
             "use_ai_translation": self.cb_ai_trans.isChecked(),
             "use_ai_ocr": self.cb_ai_ocr.isChecked(),
             "ocr_enable_sea_langs": self.cb_ocr_sea_langs.isChecked(),
+            "ocr_lang_mode": str(self.combo_ocr_lang_mode.currentData() or "auto"),
             "translation_display_mode": self.combo_trans_display.currentData(),
             "auto_check_update": self.cb_auto_update.isChecked(),
         }
@@ -17028,7 +18203,10 @@ class SettingsDialog(QDialog):
         for k, val in toolbar_entries:
             new_settings[k] = val
 
-        save_settings(new_settings)
+        if not save_settings(new_settings):
+            err_msg = get_last_settings_save_error() or "无法写入配置文件，原有配置已保持不变。"
+            QMessageBox.critical(self, "保存设置失败", f"未能保存偏好设置：\n{err_msg}")
+            return
         main_app = self.parent()
         if main_app is not None and not hasattr(main_app, "pin_drawer") and hasattr(main_app, "main_app_ref"):
             main_app = main_app.main_app_ref
@@ -17090,22 +18268,34 @@ class ScrollCaptureThread(_ManagedQThread):
     def run(self):
         try:
             with mss.mss() as sct:
+                px, py, pw, ph = _logical_rect_to_phys(self.rect)
+                vmon = sct.monitors[0]
+                vx0, vy0 = int(vmon["left"]), int(vmon["top"])
+                vx1, vy1 = vx0 + int(vmon["width"]), vy0 + int(vmon["height"])
                 border = 3
+                cx0 = max(vx0, min(px + border, vx1 - 16))
+                cy0 = max(vy0, min(py + border, vy1 - 16))
+                cx1 = min(vx1, max(cx0 + 16, px + pw - border))
+                cy1 = min(vy1, max(cy0 + 16, py + ph - border))
                 monitor = {
-                    "top": self.rect.y() + border,
-                    "left": self.rect.x() + border,
-                    "width": max(1, self.rect.width() - (border * 2)),
-                    "height": max(1, self.rect.height() - (border * 2))
+                    "top": cy0,
+                    "left": cx0,
+                    "width": max(1, cx1 - cx0),
+                    "height": max(1, cy1 - cy0),
                 }
                 first_frame = self.grab_frame_bgr(sct, monitor)
                 self.captured_frames.append(first_frame)
                 self.frame_count += 1
 
-                center = self.rect.center()
+                phys_cx = (cx0 + cx1) // 2
+                phys_cy = (cy0 + cy1) // 2
                 identical_count = 0
 
                 while self.is_recording and self.frame_count < SCROLL_MAX_FRAMES:
-                    QCursor.setPos(QPoint(center.x(), center.y()))
+                    try:
+                        ctypes.windll.user32.SetCursorPos(int(phys_cx), int(phys_cy))
+                    except Exception:
+                        pass
                     send_mouse_wheel(SCROLL_WHEEL_DELTA)
                     time.sleep(SCROLL_SETTLE_DELAY)
                     if not self.is_recording:
@@ -17144,58 +18334,237 @@ class ScrollCaptureThread(_ManagedQThread):
 # ==========================================
 # SCREEN RECORDING SYSTEM (F4)
 # ==========================================
-def convert_video_to_gif(video_path, gif_path, max_fps=15, scale=1.0):
+def detect_video_container(path):
+    """按文件魔数识别真实视频容器格式（mp4 / avi），不轻信文件后缀。"""
+    if not path or not os.path.isfile(path):
+        return "mp4" if str(path or "").lower().endswith(".mp4") else "avi"
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(16)
+        if len(hdr) >= 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"AVI ":
+            return "avi"
+        if len(hdr) >= 12 and b"ftyp" in hdr[4:12]:
+            return "mp4"
+    except OSError:
+        pass
+    return "avi" if str(path).lower().endswith(".avi") else "mp4"
+
+
+def transcode_avi_to_mp4(src_path, dst_path):
+    """将 AVI 回退录屏转码为真正的 MP4 容器；若无可用 MP4 编码器则返回 False，绝不只改后缀。"""
+    if not src_path or not os.path.isfile(src_path):
+        return False
+    abs_dst = os.path.abspath(dst_path)
+    os.makedirs(os.path.dirname(abs_dst), exist_ok=True)
+    tmp_mp4 = f"{abs_dst}.{os.getpid()}.{uuid.uuid4().hex[:6]}.mp4"
+    try:
+        # 1. 优先使用系统 PATH 中的 ffmpeg 转码为标准 H.264 MP4
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                [ffmpeg_bin, "-y", "-i", src_path, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", tmp_mp4],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+                timeout=120,
+            )
+            if proc.returncode == 0 and os.path.isfile(tmp_mp4) and os.path.getsize(tmp_mp4) > 0 and detect_video_container(tmp_mp4) == "mp4":
+                os.replace(tmp_mp4, abs_dst)
+                return True
+            if os.path.exists(tmp_mp4):
+                os.remove(tmp_mp4)
+
+        # 2. 回退使用 OpenCV mp4v 重新编码并验证生成文件确实为 MP4 容器
+        cap = cv2.VideoCapture(src_path)
+        if not cap.isOpened():
+            return False
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if w <= 0 or h <= 0:
+            cap.release()
+            return False
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(tmp_mp4, fourcc, fps, (w, h))
+        if not writer.isOpened():
+            cap.release()
+            writer.release()
+            return False
+        wrote = 0
+        try:
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                writer.write(frame)
+                wrote += 1
+        finally:
+            cap.release()
+            writer.release()
+        if wrote > 0 and os.path.isfile(tmp_mp4) and os.path.getsize(tmp_mp4) > 0 and detect_video_container(tmp_mp4) == "mp4":
+            os.replace(tmp_mp4, abs_dst)
+            return True
+        return False
+    except Exception as e:
+        logging.warning("AVI 转码 MP4 失败: %s", e)
+        return False
+    finally:
+        if os.path.exists(tmp_mp4):
+            try:
+                os.remove(tmp_mp4)
+            except OSError:
+                pass
+
+
+def convert_video_to_gif(
+    video_path,
+    gif_path,
+    max_fps=15,
+    scale=1.0,
+    max_frames=300,
+    max_memory_mb=128,
+    is_cancelled_fn=None,
+):
     """
-    使用 OpenCV 解码帧并结合 Pillow 将视频高效转换为高质量自适应调色板 GIF。
-    无需安装 ffmpeg，内存占用低，耗时极短。支持自定义帧率与缩放尺寸。
+    使用 OpenCV 解码并结合 Pillow 生成自适应调色板 GIF：
+    - 强制限制总帧数与内存预算（超限时自动调大抽帧步长或缩放尺寸），杜绝长视频 OOM；
+    - 支持协作式取消与临时文件原子替换。
     """
-    if not os.path.exists(video_path):
+    if not video_path or not os.path.exists(video_path):
         return False
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         return False
 
-    video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    step = max(1, int(round(video_fps / max(1, max_fps))))
-    target_fps = video_fps / step
-    duration_ms = int(1000.0 / target_fps)
+    tmp_gif = f"{os.path.abspath(gif_path)}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+    try:
+        video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        total_src_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
 
-    frames = []
-    idx = 0
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        if idx % step == 0:
-            if scale < 0.99:
-                nw = max(16, int(frame.shape[1] * scale))
-                nh = max(16, int(frame.shape[0] * scale))
-                if nw % 2 != 0: nw -= 1
-                if nh % 2 != 0: nh -= 1
-                frame = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            pil_img = Image.fromarray(rgb)
-            p_img = pil_img.convert('P', palette=Image.ADAPTIVE, colors=128)
-            frames.append(p_img)
-        idx += 1
-    cap.release()
+        eff_scale = min(1.0, max(0.15, float(scale)))
+        if src_w > 0 and src_h > 0:
+            max_side = max(src_w, src_h) * eff_scale
+            if max_side > 1280:
+                eff_scale *= (1280.0 / max_side)
 
-    if not frames:
-        return False
+        step = max(1, int(round(video_fps / max(1, max_fps))))
+        if total_src_frames > 0 and max_frames > 0:
+            est_sampled = total_src_frames / float(step)
+            if est_sampled > max_frames:
+                step = max(step, int(math.ceil(total_src_frames / float(max_frames))))
 
-    os.makedirs(os.path.dirname(os.path.abspath(gif_path)), exist_ok=True)
-    frames[0].save(
-        gif_path,
-        save_all=True,
-        append_images=frames[1:],
-        duration=duration_ms,
-        loop=0,
-        optimize=True
-    )
-    return True
+        # 按内存上限进一步校验：每帧 8-bit 调色板图约 w*h 字节（含 Pillow 编码工作集按 2x 估算）
+        mem_budget_bytes = max(8, int(max_memory_mb)) * 1024 * 1024
+        if src_w > 0 and src_h > 0:
+            est_w = max(16, int(src_w * eff_scale))
+            est_h = max(16, int(src_h * eff_scale))
+            per_frame_bytes = max(1, est_w * est_h * 2)
+            max_by_mem = max(10, mem_budget_bytes // per_frame_bytes)
+            effective_max_frames = min(max_frames, max_by_mem)
+            if total_src_frames > 0 and (total_src_frames / float(step)) > effective_max_frames:
+                step = max(step, int(math.ceil(total_src_frames / float(effective_max_frames))))
+        else:
+            effective_max_frames = max_frames
+
+        target_fps = max(1.0, video_fps / step)
+        duration_ms = max(20, int(round(1000.0 / target_fps)))
+
+        frames = []
+        used_bytes = 0
+        idx = 0
+        while True:
+            if is_cancelled_fn and is_cancelled_fn():
+                return False
+            ret, frame = cap.read()
+            if not ret:
+                break
+            if idx % step == 0:
+                if eff_scale < 0.99:
+                    nw = max(16, int(frame.shape[1] * eff_scale))
+                    nh = max(16, int(frame.shape[0] * eff_scale))
+                    if nw % 2 != 0: nw -= 1
+                    if nh % 2 != 0: nh -= 1
+                    frame = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
+                frame_bytes = int(frame.shape[0] * frame.shape[1] * 2)
+                if len(frames) >= effective_max_frames or (used_bytes + frame_bytes > mem_budget_bytes and frames):
+                    break
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                pil_img = Image.fromarray(rgb)
+                p_img = pil_img.convert('P', palette=Image.ADAPTIVE, colors=128)
+                frames.append(p_img)
+                used_bytes += frame_bytes
+            idx += 1
+
+        if not frames or (is_cancelled_fn and is_cancelled_fn()):
+            return False
+
+        os.makedirs(os.path.dirname(os.path.abspath(gif_path)), exist_ok=True)
+        frames[0].save(
+            tmp_gif,
+            format="GIF",
+            save_all=True,
+            append_images=frames[1:],
+            duration=duration_ms,
+            loop=0,
+            optimize=True,
+        )
+        if is_cancelled_fn and is_cancelled_fn():
+            return False
+        os.replace(tmp_gif, gif_path)
+        return True
+    finally:
+        cap.release()
+        if os.path.exists(tmp_gif):
+            try:
+                os.remove(tmp_gif)
+            except OSError:
+                pass
 
 
-class ScreenRecorderThread(QThread):
+class GifExportWorker(_ManagedQThread):
+    """后台 GIF 转换线程，避免转换大分辨率录屏时阻塞主界面。"""
+    done = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, video_path, gif_path, max_fps=10, scale=0.75, max_frames=300, max_memory_mb=128):
+        super().__init__()
+        self.video_path = video_path
+        self.gif_path = gif_path
+        self.max_fps = max_fps
+        self.scale = scale
+        self.max_frames = max_frames
+        self.max_memory_mb = max_memory_mb
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        self._cancel_event.set()
+
+    def run(self):
+        try:
+            ok = convert_video_to_gif(
+                self.video_path,
+                self.gif_path,
+                max_fps=self.max_fps,
+                scale=self.scale,
+                max_frames=self.max_frames,
+                max_memory_mb=self.max_memory_mb,
+                is_cancelled_fn=self._cancel_event.is_set,
+            )
+            if self._cancel_event.is_set():
+                return
+            if ok and os.path.isfile(self.gif_path) and os.path.getsize(self.gif_path) > 0:
+                self.done.emit(self.gif_path)
+            else:
+                self.failed.emit("GIF 动图生成失败，请检查录屏文件。")
+        except Exception as e:
+            if not self._cancel_event.is_set():
+                self.failed.emit(str(e))
+
+
+class ScreenRecorderThread(_ManagedQThread):
     time_tick = pyqtSignal(int)
     recording_finished = pyqtSignal(dict)
     error_occurred = pyqtSignal(str)
@@ -17204,6 +18573,8 @@ class ScreenRecorderThread(QThread):
         super().__init__()
         self.rect = rect
         self.quality_key = quality_key
+        self._stop_event = threading.Event()
+        self._cancel_event = threading.Event()
         self.is_running = False
         self.is_paused = False
         self.temp_video_path = None
@@ -17222,33 +18593,41 @@ class ScreenRecorderThread(QThread):
         return self.is_paused
 
     def stop(self):
+        self._stop_event.set()
         self.is_running = False
 
+    def cancel(self):
+        self._cancel_event.set()
+        self._stop_event.set()
+        self.is_running = False
+
+    def is_stop_requested(self):
+        return self._stop_event.is_set() or self._cancel_event.is_set()
+
+    def is_cancelled(self):
+        return self._cancel_event.is_set()
+
     def _compute_physical_capture_rect(self):
-        """将 Qt 逻辑选区换算为 Win32 物理像素坐标，确保高分屏/多屏录屏不偏位也不越界补黑。"""
-        lx, ly = self.rect.x(), self.rect.y()
-        lw, lh = self.rect.width(), self.rect.height()
-        px1, py1 = _logical_point_to_phys(lx, ly)
-        dpr = 1.0
-        try:
-            screen = QApplication.screenAt(QPoint(lx + lw // 2, ly + lh // 2)) or QApplication.primaryScreen()
-            if screen is not None:
-                dpr = float(screen.devicePixelRatio() or 1.0)
-        except Exception as e:
-            logging.debug("获取录屏屏幕 DPR 失败，使用默认 1.0: %s", e)
-        pw = max(16, int(round(lw * dpr)))
-        ph = max(16, int(round(lh * dpr)))
-        return px1, py1, pw, ph
+        """将 Qt 逻辑选区换算为 Win32 物理像素坐标，支持多屏、混合 DPI、负坐标与跨屏选区。"""
+        px, py, pw, ph = _logical_rect_to_phys(self.rect)
+        return px, py, max(16, pw), max(16, ph)
 
     def run(self):
+        writer = None
+        out_w = 0
+        out_h = 0
+        preset = RECORD_QUALITY_PRESETS.get(self.quality_key, RECORD_QUALITY_PRESETS['high'])
         try:
+            if self.is_stop_requested():
+                return
             os.makedirs(REC_TEMP_FOLDER, exist_ok=True)
-            preset = RECORD_QUALITY_PRESETS.get(self.quality_key, RECORD_QUALITY_PRESETS['high'])
             scale = preset['scale']
             self.fps = preset['fps']
             frame_interval = 1.0 / self.fps
 
             with mss.mss() as sct:
+                if self.is_stop_requested():
+                    return
                 phys_x, phys_y, phys_w, phys_h = self._compute_physical_capture_rect()
                 # 将物理抓屏框限制在虚拟桌面范围内，避免贴边或越界导致 mss 填充黑边
                 vmon = sct.monitors[0]
@@ -17269,22 +18648,33 @@ class ScreenRecorderThread(QThread):
                 out_w = max(16, out_w)
                 out_h = max(16, out_h)
 
-                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                ts = f"{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:19]}_{uuid.uuid4().hex[:4]}"
                 self.temp_video_path = os.path.join(REC_TEMP_FOLDER, f"rec_{ts}.mp4")
+
+                if self.is_stop_requested():
+                    return
 
                 fourcc = cv2.VideoWriter_fourcc(*'mp4v')
                 writer = cv2.VideoWriter(self.temp_video_path, fourcc, self.fps, (out_w, out_h))
                 if not writer.isOpened():
+                    try:
+                        writer.release()
+                    except Exception:
+                        pass
                     fourcc = cv2.VideoWriter_fourcc(*'XVID')
                     self.temp_video_path = self.temp_video_path.replace('.mp4', '.avi')
                     writer = cv2.VideoWriter(self.temp_video_path, fourcc, self.fps, (out_w, out_h))
 
                 if not writer.isOpened():
-                    self.error_occurred.emit("无法初始化 OpenCV VideoWriter 编码器")
+                    if not self.is_cancelled():
+                        self.error_occurred.emit("无法初始化 OpenCV VideoWriter 编码器")
+                    return
+
+                # 编码器初始化期间若已收到停止/取消信号，绝不覆盖取消状态
+                if self.is_stop_requested():
                     return
 
                 self.is_running = True
-                self.is_paused = False
                 self.frame_count = 0
                 last_emitted_sec = -1
                 next_frame_time = time.time()
@@ -17299,12 +18689,12 @@ class ScreenRecorderThread(QThread):
                     "height": cap_h,
                 }
 
-                while self.is_running:
+                while self.is_running and not self.is_stop_requested():
                     now = time.time()
                     if self.is_paused:
                         if pause_start_time == 0.0:
                             pause_start_time = now
-                        time.sleep(0.04)
+                        self._stop_event.wait(0.04)
                         continue
                     elif pause_start_time > 0.0:
                         total_paused_time += (now - pause_start_time)
@@ -17313,10 +18703,12 @@ class ScreenRecorderThread(QThread):
                     if now < next_frame_time:
                         sleep_dur = next_frame_time - now
                         if sleep_dur > 0.002:
-                            time.sleep(sleep_dur - 0.001)
+                            self._stop_event.wait(min(0.05, sleep_dur - 0.001))
                         continue
 
                     sct_img = sct.grab(monitor)
+                    if self.is_stop_requested():
+                        break
                     frame_raw = np.array(sct_img)
                     frame_bgr = cv2.cvtColor(frame_raw, cv2.COLOR_BGRA2BGR)
 
@@ -17329,6 +18721,8 @@ class ScreenRecorderThread(QThread):
                     frames_behind = expected_frames - self.frame_count
                     write_times = max(1, min(frames_behind, 4))
                     for _ in range(write_times):
+                        if self.is_stop_requested():
+                            break
                         writer.write(frame_bgr)
                         self.frame_count += 1
 
@@ -17337,31 +18731,43 @@ class ScreenRecorderThread(QThread):
                         next_frame_time = time.time()
 
                     sec = int(self.frame_count / self.fps)
-                    if sec != last_emitted_sec:
+                    if sec != last_emitted_sec and not self.is_stop_requested():
                         last_emitted_sec = sec
                         self.time_tick.emit(sec)
-
+        except Exception as e:
+            logging.error("录屏线程发生异常: %s", e, exc_info=True)
+            if not self.is_cancelled():
+                self.error_occurred.emit(str(e))
+            return
+        finally:
+            self.is_running = False
+            if writer is not None:
                 try:
                     writer.release()
                 except Exception as _w_err:
                     logging.warning("释放 VideoWriter 异常: %s", _w_err)
-                del writer
-            self.duration = self.frame_count / self.fps if self.fps > 0 else 0
+                writer = None
+            if self.is_cancelled() and self.temp_video_path and os.path.exists(self.temp_video_path):
+                try:
+                    os.remove(self.temp_video_path)
+                except OSError as _rm_err:
+                    logging.debug("取消录屏清理临时文件失败: %s", _rm_err)
 
-            info = {
-                'video_path': self.temp_video_path,
-                'duration': self.duration,
-                'width': out_w,
-                'height': out_h,
-                'frame_count': self.frame_count,
-                'fps': self.fps,
-                'quality_key': self.quality_key,
-                'quality_name': preset['name']
-            }
-            self.recording_finished.emit(info)
-        except Exception as e:
-            logging.error("录屏线程发生异常: %s", e, exc_info=True)
-            self.error_occurred.emit(str(e))
+        if self.is_cancelled():
+            return
+
+        self.duration = self.frame_count / self.fps if self.fps > 0 else 0
+        info = {
+            'video_path': self.temp_video_path,
+            'duration': self.duration,
+            'width': out_w,
+            'height': out_h,
+            'frame_count': self.frame_count,
+            'fps': self.fps,
+            'quality_key': self.quality_key,
+            'quality_name': preset['name']
+        }
+        self.recording_finished.emit(info)
 
 
 class RecordBorderFrame(QWidget):
@@ -17436,6 +18842,7 @@ class RecordingToolbar(FrostedBarWidget):
     stop_requested = pyqtSignal()
     pause_toggled = pyqtSignal(bool)
     cancel_requested = pyqtSignal()
+    esc_requested = pyqtSignal()
     quality_changed = pyqtSignal(str)
 
     def __init__(self, rect, default_quality='original', parent=None):
@@ -17614,7 +19021,7 @@ class RecordingToolbar(FrostedBarWidget):
 
         self._esc_shortcut = QShortcut(QKeySequence(Qt.Key_Escape), self)
         self._esc_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
-        self._esc_shortcut.activated.connect(self.cancel_requested.emit)
+        self._esc_shortcut.activated.connect(self.esc_requested.emit)
 
         self.adjustSize()
         self._position_toolbar()
@@ -17629,7 +19036,8 @@ class RecordingToolbar(FrostedBarWidget):
         self.update_frosted_bg()
 
     def _position_toolbar(self):
-        screen_geo = QApplication.primaryScreen().geometry()
+        screen = QApplication.screenAt(self.target_rect.center()) or QApplication.primaryScreen()
+        screen_geo = screen.geometry() if screen else QRect(0, 0, 1920, 1080)
         w = self.width()
         h = self.height()
         pad = self.SHADOW_PAD
@@ -17637,8 +19045,8 @@ class RecordingToolbar(FrostedBarWidget):
         y = self.target_rect.bottom() + 10 - pad
         if y + h > screen_geo.bottom() - 10 + pad:
             y = self.target_rect.top() - h - 10 + pad
-        x = max(10 - pad, min(x, screen_geo.right() - w - 10 + pad))
-        y = max(10 - pad, min(y, screen_geo.bottom() - h - 10 + pad))
+        x = max(screen_geo.left() + 10 - pad, min(x, screen_geo.right() - w - 10 + pad))
+        y = max(screen_geo.top() + 10 - pad, min(y, screen_geo.bottom() - h - 10 + pad))
         self.move(x, y)
 
     def mousePressEvent(self, event):
@@ -17651,7 +19059,7 @@ class RecordingToolbar(FrostedBarWidget):
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
-            self.cancel_requested.emit()
+            self.esc_requested.emit()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -17716,7 +19124,11 @@ class RecordingExportDialog(QDialog):
         super().__init__(parent)
         self.info = info
         self.video_path = info.get('video_path', '')
+        self._source_container = detect_video_container(self.video_path)
         self.temp_gif_path = None
+        self._clipboard_gif_paths = set()
+        self._gif_worker = None
+        self._dialog_closed = False
         self.cap = None
         self.total_frames = 0
         self.current_frame = 0
@@ -18041,75 +19453,179 @@ class RecordingExportDialog(QDialog):
         self.show_frame(value)
 
     def save_as_mp4(self):
-        default_name = f"ScreenRecording_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
-        out_path, _ = QFileDialog.getSaveFileName(self, "保存 MP4 录屏视频", default_name, "MP4 视频 (*.mp4);;所有文件 (*.*)")
-        if out_path:
+        src_kind = detect_video_container(self.video_path)
+        ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+        if src_kind == "mp4":
+            default_name = f"ScreenRecording_{ts}.mp4"
+            out_path, _ = QFileDialog.getSaveFileName(self, "保存 MP4 录屏视频", default_name, "MP4 视频 (*.mp4);;所有文件 (*.*)")
+            if out_path:
+                try:
+                    shutil.copyfile(self.video_path, out_path)
+                    QMessageBox.information(self, "导出成功", f"MP4 视频已成功保存至:\n{out_path}")
+                except Exception as e:
+                    QMessageBox.critical(self, "导出失败", f"保存 MP4 视频失败: {e}")
+            return
+
+        # 源录屏为 AVI 回退容器：优先尝试真正转码为 MP4，无法转码时按真实 .avi 容器另存（绝不只改后缀）
+        default_mp4 = f"ScreenRecording_{ts}.mp4"
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "导出录屏视频", default_mp4,
+            "MP4 视频 (*.mp4);;AVI 视频 (*.avi);;所有文件 (*.*)"
+        )
+        if not out_path:
+            return
+        if out_path.lower().endswith(".avi"):
             try:
                 shutil.copyfile(self.video_path, out_path)
-                QMessageBox.information(self, "导出成功", f"MP4 视频已成功保存至:\n{out_path}")
+                QMessageBox.information(self, "导出成功", f"AVI 视频已成功保存至:\n{out_path}")
             except Exception as e:
-                QMessageBox.critical(self, "导出失败", f"保存 MP4 视频失败: {e}")
+                QMessageBox.critical(self, "导出失败", f"保存 AVI 视频失败: {e}")
+            return
 
-    def _ensure_gif_generated(self):
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            transcoded = transcode_avi_to_mp4(self.video_path, out_path)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if transcoded:
+            QMessageBox.information(self, "导出成功", f"已将录屏转码为标准 MP4 并保存至:\n{out_path}")
+            return
+
+        # 转码不可用：明确提示并改按真实 .avi 容器另存，绝不把 AVI 内容伪装成 .mp4
+        avi_fallback = os.path.splitext(out_path)[0] + ".avi"
+        ans = QMessageBox.question(
+            self,
+            "无法直接导出 MP4",
+            "当前录屏使用了 AVI 回退编码且本机缺少可用的 MP4 转码器。\n"
+            f"为保证视频可正常播放，是否按真实 AVI 容器保存为：\n{avi_fallback}？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if ans == QMessageBox.Yes:
+            try:
+                shutil.copyfile(self.video_path, avi_fallback)
+                QMessageBox.information(self, "导出成功", f"AVI 视频已成功保存至:\n{avi_fallback}")
+            except Exception as e:
+                QMessageBox.critical(self, "导出失败", f"保存 AVI 视频失败: {e}")
+
+    def _gif_target_spec(self):
         fps_map = {"5 FPS": 5, "10 FPS": 10, "15 FPS": 15, "20 FPS": 20}
         scale_map = {"原尺寸 (100%)": 1.0, "高清 (75%)": 0.75, "适中 (50%)": 0.5, "紧凑 (33%)": 0.33}
         chosen_fps = fps_map.get(self.combo_gif_fps.currentText(), 10)
         chosen_scale = scale_map.get(self.combo_gif_scale.currentText(), 0.75)
-
         gif_name = f"{os.path.splitext(os.path.basename(self.video_path))[0]}_{chosen_fps}fps_{int(chosen_scale*100)}.gif"
         target_path = os.path.join(REC_TEMP_FOLDER, gif_name)
-        if os.path.exists(target_path):
+        return chosen_fps, chosen_scale, target_path
+
+    def _set_gif_busy(self, busy, status_text=None):
+        self.btn_save_gif.setEnabled(not busy)
+        self.btn_copy_gif.setEnabled(not busy)
+        self.combo_gif_fps.setEnabled(not busy)
+        self.combo_gif_scale.setEnabled(not busy)
+        if busy and status_text:
+            self.btn_save_gif.setText(status_text)
+        else:
+            self.btn_save_gif.setText("导出 GIF 动图")
+
+    def _run_gif_export_async(self, on_ready):
+        """在后台线程生成 GIF（已有缓存则直接回调），防止阻塞预览窗口 UI。"""
+        chosen_fps, chosen_scale, target_path = self._gif_target_spec()
+        if os.path.isfile(target_path) and os.path.getsize(target_path) > 0:
             self.temp_gif_path = target_path
-            return self.temp_gif_path
+            on_ready(target_path)
+            return
+        if self._gif_worker is not None and self._gif_worker.isRunning():
+            return
 
         self.temp_gif_path = target_path
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            ok = convert_video_to_gif(self.video_path, self.temp_gif_path, max_fps=chosen_fps, scale=chosen_scale)
-            if not ok:
-                return None
-            return self.temp_gif_path
-        finally:
-            QApplication.restoreOverrideCursor()
+        self._set_gif_busy(True, "生成 GIF 中…")
+        worker = GifExportWorker(self.video_path, target_path, max_fps=chosen_fps, scale=chosen_scale)
+        self._gif_worker = worker
+
+        def _on_done(gif_path, _w=worker):
+            if self._dialog_closed or self._gif_worker is not _w:
+                return
+            self._gif_worker = None
+            self._set_gif_busy(False)
+            self.temp_gif_path = gif_path
+            on_ready(gif_path)
+
+        def _on_failed(err_msg, _w=worker):
+            if self._dialog_closed or self._gif_worker is not _w:
+                return
+            self._gif_worker = None
+            self._set_gif_busy(False)
+            QMessageBox.critical(self, "生成失败", err_msg or "GIF 动图生成失败，请检查视频文件。")
+
+        worker.done.connect(_on_done)
+        worker.failed.connect(_on_failed)
+        worker.start()
 
     def save_as_gif(self):
-        gif_file = self._ensure_gif_generated()
-        if not gif_file or not os.path.exists(gif_file):
-            QMessageBox.critical(self, "生成失败", "GIF 动图生成失败，请检查视频文件。")
-            return
-        default_name = f"ScreenRecording_{datetime.now().strftime('%Y%m%d_%H%M%S')}.gif"
-        out_path, _ = QFileDialog.getSaveFileName(self, "保存 GIF 动图", default_name, "GIF 动图 (*.gif);;所有文件 (*.*)")
-        if out_path:
-            try:
-                shutil.copyfile(gif_file, out_path)
-                QMessageBox.information(self, "导出成功", f"GIF 动图已成功保存至:\n{out_path}")
-            except Exception as e:
-                QMessageBox.critical(self, "导出失败", f"保存 GIF 动图失败: {e}")
+        def _after_gif(gif_file):
+            if not gif_file or not os.path.exists(gif_file):
+                QMessageBox.critical(self, "生成失败", "GIF 动图生成失败，请检查视频文件。")
+                return
+            default_name = f"ScreenRecording_{datetime.now().strftime('%Y%m%d_%H%M%S')}.gif"
+            out_path, _ = QFileDialog.getSaveFileName(self, "保存 GIF 动图", default_name, "GIF 动图 (*.gif);;所有文件 (*.*)")
+            if out_path:
+                try:
+                    shutil.copyfile(gif_file, out_path)
+                    QMessageBox.information(self, "导出成功", f"GIF 动图已成功保存至:\n{out_path}")
+                except Exception as e:
+                    QMessageBox.critical(self, "导出失败", f"保存 GIF 动图失败: {e}")
+
+        self._run_gif_export_async(_after_gif)
 
     def copy_gif_to_clipboard(self):
-        gif_file = self._ensure_gif_generated()
-        if not gif_file or not os.path.exists(gif_file):
-            QMessageBox.critical(self, "生成失败", "GIF 动图生成失败，请检查视频文件。")
-            return
-        try:
-            mime = QMimeData()
-            mime.setUrls([QUrl.fromLocalFile(os.path.abspath(gif_file))])
-            img = QImage(gif_file)
-            if not img.isNull():
-                mime.setImageData(img)
-            QApplication.clipboard().setMimeData(mime)
-            QMessageBox.information(self, "复制成功", "GIF 动图已复制到剪贴板！\n可以直接粘贴到聊天软件、文档或文件夹中。")
-        except Exception as e:
-            QMessageBox.critical(self, "复制失败", f"复制到剪贴板失败: {e}")
+        def _after_gif(gif_file):
+            if not gif_file or not os.path.exists(gif_file):
+                QMessageBox.critical(self, "生成失败", "GIF 动图生成失败，请检查视频文件。")
+                return
+            try:
+                # 拷贝到独立剪贴板持久化文件（预览关闭时不删除，确保关窗后粘贴仍有效）
+                os.makedirs(REC_TEMP_FOLDER, exist_ok=True)
+                clip_gif = os.path.join(
+                    REC_TEMP_FOLDER,
+                    f"clip_gif_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.gif",
+                )
+                shutil.copyfile(gif_file, clip_gif)
+                self._clipboard_gif_paths.add(os.path.abspath(clip_gif))
+                mime = QMimeData()
+                mime.setUrls([QUrl.fromLocalFile(os.path.abspath(clip_gif))])
+                img = QImage(clip_gif)
+                if not img.isNull():
+                    mime.setImageData(img)
+                QApplication.clipboard().setMimeData(mime)
+                QMessageBox.information(self, "复制成功", "GIF 动图已复制到剪贴板！\n关闭预览后仍可直接粘贴到聊天软件、文档或文件夹中。")
+            except Exception as e:
+                QMessageBox.critical(self, "复制失败", f"复制到剪贴板失败: {e}")
+
+        self._run_gif_export_async(_after_gif)
 
     def closeEvent(self, event):
+        self._dialog_closed = True
         try:
+            if getattr(self, "_gif_worker", None) is not None:
+                try:
+                    self._gif_worker.cancel()
+                    self._gif_worker.done.disconnect()
+                    self._gif_worker.failed.disconnect()
+                except Exception:
+                    pass
+                self._gif_worker = None
             if hasattr(self, 'play_timer') and self.play_timer and self.play_timer.isActive():
                 self.play_timer.stop()
             if hasattr(self, 'cap') and self.cap and self.cap.isOpened():
                 self.cap.release()
                 self.cap = None
-            if hasattr(self, 'temp_gif_path') and self.temp_gif_path and os.path.exists(self.temp_gif_path):
+            # 仅清理预览阶段未交给剪贴板的临时 GIF，保留剪贴板引用的动图文件避免关窗后粘贴失效
+            if (
+                hasattr(self, 'temp_gif_path')
+                and self.temp_gif_path
+                and os.path.abspath(self.temp_gif_path) not in getattr(self, "_clipboard_gif_paths", set())
+                and os.path.exists(self.temp_gif_path)
+            ):
                 try:
                     os.remove(self.temp_gif_path)
                 except OSError as e:
@@ -18645,6 +20161,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         self._update_watchdog.setSingleShot(True)
         self._update_watchdog.timeout.connect(self._on_update_timeout)
         self._retired_update_threads = []
+        self._retired_recording_threads = []
         self._update_dialog = None
         self._update_progress = None
         self._ocr_running = False
@@ -18682,6 +20199,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             self._boss_hidden_drawer = False
             self._boss_hidden_text_drawer = False
             self.pin_drawer = PinDrawerWindow(main_app=self)
+            CaptureHistoryManager.get_instance().register_delete_listener(self.purge_capture_history)
             self.pin_drawer.on_position_changed = lambda y: save_settings({"pin_drawer_top_offset": int(y)})
             if _init_settings.get("pin_drawer_top_offset") is not None:
                 self.pin_drawer.set_top_offset(_init_settings.get("pin_drawer_top_offset"), save=False)
@@ -18819,6 +20337,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             for pw in list(self.pinned_windows):
                 try:
                     if pw is not None and pw.isVisible():
+                        pw._boss_hidden = True
                         pw.hide()
                         hidden_list.append(pw)
                 except RuntimeError:
@@ -18842,7 +20361,10 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         else:
             for pw in list(self._boss_hidden_pins):
                 try:
-                    if pw is not None:
+                    if pw is not None and not getattr(pw, "_pin_closed", False):
+                        pw._boss_hidden = False
+                        if pw not in self.pinned_windows:
+                            self.pinned_windows.append(pw)
                         pw.show()
                         pw.raise_()
                 except RuntimeError:
@@ -18907,7 +20429,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         self._ct_restore_toast.show()
 
     def pin_all_to_drawer(self):
-        """一键将当前桌面上的所有贴图批量收入右侧抽屉。"""
+        """一键将当前桌面上的所有贴图批量收入右侧抽屉（先确认全部持久化成功，再关闭源窗口）。"""
         if self.parent_tool is not None:
             return self.root_tool.pin_all_to_drawer()
         drawer = getattr(self, "pin_drawer", None)
@@ -18916,19 +20438,26 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         if not drawer.drawer_enabled:
             drawer.set_feature_enabled(True)
             save_settings({"drawer_hover_enabled": True})
-        pixmaps = []
+        targets = []
         for pw in list(self.pinned_windows):
             try:
                 if pw is not None and pw.pixmap and not pw.pixmap.isNull():
-                    pixmaps.append(pw.pixmap)
-                    pw._dropped_to_drawer = True
-                    pw.close()
+                    targets.append((pw, pw.pixmap))
             except RuntimeError:
                 pass
-        if pixmaps:
-            drawer._insert_pixmaps(pixmaps, keep_open_ms=900)
-            self._batch_drawer_toast = PinToast(f"🗄️ 已将 {len(pixmaps)} 张贴图全部收入抽屉", pinned=True)
-            self._batch_drawer_toast.show()
+        if not targets:
+            return
+        inserted = drawer._insert_pixmaps([p for _, p in targets], keep_open_ms=900)
+        if inserted != len(targets):
+            return
+        for pw, _ in targets:
+            try:
+                pw._dropped_to_drawer = True
+                pw.close()
+            except RuntimeError:
+                pass
+        self._batch_drawer_toast = PinToast(f"🗄️ 已将 {len(targets)} 张贴图全部收入抽屉", pinned=True)
+        self._batch_drawer_toast.show()
 
     def close_all_pins(self):
         """关闭全部当前显示的桌面贴图（记录仍可按 F3 找回）。"""
@@ -18957,18 +20486,16 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         self.edits = state['edits']
         new_rect = state['selection_rect']
         new_rot = state.get('rotated_base_pixmap')
-        old_rot = getattr(self, '_rotated_base_pixmap', None)
-        content_changed = (new_rect != self.selection_rect) or (new_rot is not old_rot)
         self.selection_rect = new_rect
         self._rotated_base_pixmap = new_rot
         self._rotated_display_cache = None
         self.update_undo_redo_states()
         self.update()
-        if content_changed:
-            self._invalidate_text_doc()
-            self.update_toolbar_positions()
-            if self.state == "EDITING":
-                self._schedule_auto_text_ocr()
+        # 撤销/重做可能改变遮挡/马赛克/文字/选区，统一失效 OCR 缓存防止复用打码前结果
+        self._invalidate_text_doc()
+        self.update_toolbar_positions()
+        if self.state == "EDITING":
+            self._schedule_auto_text_ocr()
 
     def undo(self):
         if self.has_pending_rotation_preview():
@@ -19016,21 +20543,35 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         y2 = int(round((rel.top() + rel.height()) * sy))
         return QRect(x1, y1, max(1, x2 - x1), max(1, y2 - y1)).intersected(base.rect())
 
-    def _crop_selection_content(self, rect):
-        """截取选区内某个屏幕矩形对应的底图内容（兼容旋转后的选区）"""
-        base = getattr(self, '_rotated_base_pixmap', None)
-        if base is None or base.isNull():
-            return self.original_screen.copy(rect)
-        return base.copy(self._selection_rect_to_base(rect))
+    def _crop_composited_selection(self, rect):
+        """从包含全部遮挡与标注的最终合成图中裁剪子区域（用于局部 OCR，绝不绕过遮挡）。"""
+        self.commit_text_edit()
+        final_pix = self.get_final_static_image()
+        if final_pix is None or final_pix.isNull():
+            return QPixmap()
+        sel = self.selection_rect
+        if sel.isNull() or sel.width() <= 0 or sel.height() <= 0:
+            return final_pix
+        rel = rect.normalized().intersected(sel)
+        if rel.isEmpty():
+            return QPixmap()
+        sx = final_pix.width() / float(sel.width())
+        sy = final_pix.height() / float(sel.height())
+        x1 = int(round((rel.left() - sel.left()) * sx))
+        y1 = int(round((rel.top() - sel.top()) * sy))
+        x2 = int(round((rel.left() - sel.left() + rel.width()) * sx))
+        y2 = int(round((rel.top() - sel.top() + rel.height()) * sy))
+        crop = QRect(x1, y1, max(1, x2 - x1), max(1, y2 - y1)).intersected(final_pix.rect())
+        return final_pix.copy(crop) if not crop.isEmpty() else QPixmap()
 
     def _selection_base_pixmap(self):
-        """当前选区的底图（不含标注，真实分辨率）；旋转后返回旋转后的底图"""
+        """当前选区的底图（不含标注，按 DPR 精确换算真实物理分辨率）；旋转后返回旋转后的底图"""
         rot = getattr(self, '_rotated_base_pixmap', None)
         if rot is not None and not rot.isNull():
             return QPixmap(rot)
         if getattr(self, 'original_screen', None) is None or self.selection_rect.isNull():
             return QPixmap()
-        return self.original_screen.copy(self.selection_rect)
+        return _pixmap_copy_logical(self.original_screen, self.selection_rect)
 
     def _scaled_for_selection(self, pm, cache_attr):
         if pm is None or pm.isNull():
@@ -19199,8 +20740,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
     def erase_annotation_under_mouse(self, pos):
         removed = self._erase_annotation_at(pos, saved_attr='eraser_state_saved')
         if removed is not None:
-            if removed.get('type') in ('TEXT', 'MOSAIC_BLUR', 'BLUR_STROKE'):
-                self._erased_content_edit = True
+            self._erased_content_edit = True
             return True
         return False
 
@@ -19521,8 +21061,8 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             QApplication.processEvents()
 
         t2 = _time.time()
-        screen = QApplication.primaryScreen()
-        self.original_screen = screen.grabWindow(0)
+        self.original_screen, vgeom = _capture_virtual_desktop_pixmap()
+        self._virtual_origin = vgeom.topLeft()
 
         # 截屏完成之后再临时隐藏活动中的父截图层、非模态弹窗及窗口置顶徽章，避免遮挡/抢占焦点
         self._temp_hidden_parent_info = None
@@ -19562,11 +21102,14 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
                 _d.ensure_on_top()
         t3 = _time.time()
         self.original_screen_image = self.original_screen.toImage()
-        self.blurred_screen = create_frosted_pixmap(self.original_screen, self.original_screen.width(), self.original_screen.height())
+        self.blurred_screen = create_frosted_pixmap(self.original_screen, vgeom.width(), vgeom.height())
         t4 = _time.time()
-        self.setGeometry(0, 0, self.original_screen.width(), self.original_screen.height())
+        self.setGeometry(vgeom)
         self.setMouseTracking(True)
-        self.showFullScreen()
+        if len(QApplication.screens() or []) > 1 or vgeom.x() != 0 or vgeom.y() != 0:
+            self.show()
+        else:
+            self.showFullScreen()
         _force_activate_window(self)
         self.setFocus()
         self.setCursor(Qt.CrossCursor)
@@ -19713,16 +21256,13 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             if sec is not None and getattr(sec, "_capture_active", False):
                 return sec.activate_ocr()
 
-        # 1. 若已有有效选区正在编辑，直接以该选区开启 OCR
+        # 1. 若已有有效选区正在编辑，直接以包含全部遮挡/标注的最终合成图开启 OCR
         if self.state == "EDITING" and hasattr(self, 'selection_rect') and not self.selection_rect.isNull() and self.selection_rect.width() > 10:
-            rect = QRect(self.selection_rect)
+            self.commit_text_edit()
             if self.has_pending_rotation_preview():
                 self.commit_rotation_preview()
-                rect = QRect(self.selection_rect)
-            if getattr(self, '_rotated_base_pixmap', None) is not None:
-                sub_pixmap = self._selection_base_pixmap()
-            else:
-                sub_pixmap = self.original_screen.copy(rect) if (hasattr(self, 'original_screen') and self.original_screen) else None
+            rect = QRect(self.selection_rect)
+            sub_pixmap = self.get_final_static_image()
             self.hide_app(keep_history=False)
             self.start_quick_ocr_session(rect, sub_pixmap)
             return
@@ -19767,35 +21307,53 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
                 sub_pixmap = pre_pixmap
             else:
                 if hasattr(self, 'original_screen') and self.original_screen and not self.original_screen.isNull():
-                    rect = target_rect.normalized().intersected(self.original_screen.rect())
+                    dpr = float(self.original_screen.devicePixelRatio() or 1.0)
+                    logical_bounds = QRect(
+                        0, 0,
+                        max(1, int(round(self.original_screen.width() / dpr))),
+                        max(1, int(round(self.original_screen.height() / dpr))),
+                    )
+                    rect = target_rect.normalized().intersected(logical_bounds)
                     if rect.width() < 5 or rect.height() < 5:
                         return
-                    sub_pixmap = self.original_screen.copy(rect)
+                    sub_pixmap = _pixmap_copy_logical(self.original_screen, rect)
                 else:
-                    screen = QApplication.primaryScreen()
-                    full = screen.grabWindow(0)
-                    rect = target_rect.normalized().intersected(full.rect())
+                    full, vgeom = _capture_virtual_desktop_pixmap()
+                    rel = target_rect.normalized().translated(-vgeom.topLeft())
+                    rect = rel.intersected(QRect(0, 0, vgeom.width(), vgeom.height()))
                     if rect.width() < 5 or rect.height() < 5:
                         return
-                    sub_pixmap = full.copy(rect)
+                    sub_pixmap = _pixmap_copy_logical(full, rect)
 
-            QToolTip.showText(QCursor.pos(), "🔤 正在识别并翻译文字...", None, QRect(), 3000)
+            old_qw = getattr(self, "_quick_ocr_worker", None)
+            if old_qw is not None:
+                try:
+                    old_qw.cancel()
+                    old_qw.ocr_done.disconnect()
+                except Exception:
+                    pass
+                self._quick_ocr_worker = None
+            QToolTip.showText(QCursor.pos(), "🔤 正在识别文字...", None, QRect(), 3000)
             ocr_img = sub_pixmap.toImage() if sub_pixmap else QImage()
-            self._quick_ocr_worker = OcrWorker(ocr_img, use_ai=load_settings().get("use_ai_ocr", False))
-            self._quick_ocr_worker.ocr_done.connect(self._on_quick_ocr_finished)
-            self._quick_ocr_worker.start()
+            worker = OcrWorker(ocr_img, use_ai=load_settings().get("use_ai_ocr", False))
+            self._quick_ocr_worker = worker
+            worker.ocr_done.connect(lambda text, _w=worker: self._on_quick_ocr_finished(text, _w))
+            worker.start()
         except Exception as e:
             logging.error("start_quick_ocr_session 异常: %s", e, exc_info=True)
             QToolTip.hideText()
 
-    def _on_quick_ocr_finished(self, text):
+    def _on_quick_ocr_finished(self, text, worker=None):
         try:
+            if worker is not None and worker is not getattr(self, "_quick_ocr_worker", None):
+                return
+            active_w = worker if worker is not None else getattr(self, "_quick_ocr_worker", None)
+            self._quick_ocr_worker = None
             QToolTip.hideText()
-            worker = getattr(self, "_quick_ocr_worker", None)
-            codes = getattr(worker, "detected_codes", []) if worker is not None else []
-            doc = getattr(worker, "ocr_doc", None) if worker is not None else None
-            src_img = getattr(worker, "image", None) if worker is not None else None
-            warn = getattr(worker, "ocr_warning", "") if worker is not None else ""
+            codes = getattr(active_w, "detected_codes", []) if active_w is not None else []
+            doc = getattr(active_w, "ocr_doc", None) if active_w is not None else None
+            src_img = getattr(active_w, "image", None) if active_w is not None else None
+            warn = getattr(active_w, "ocr_warning", "") if active_w is not None else ""
             if (not text or not text.strip()) and not codes:
                 QMessageBox.information(None, "文字识别结果", "未能识别到有效文字或二维码，请重新框选。")
                 return
@@ -19889,12 +21447,8 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             btn.setEnabled(not busy)
 
     def _current_capture_image(self, include_annotations=True):
+        """始终返回包含所有遮挡、马赛克、模糊、图形与文字标注的最终合成图，绝不绕过遮挡。"""
         self.commit_text_edit()
-        if not include_annotations and hasattr(self, 'original_screen') and self.original_screen and not self.selection_rect.isNull() and not self.has_pending_rotation_preview():
-            has_content_edit = any(e.get('type') in ('TEXT', 'MOSAIC_BLUR', 'BLUR_STROKE') for e in (self.edits or []))
-            if not has_content_edit:
-                pixmap = self._selection_base_pixmap()
-                return pixmap.toImage() if pixmap is not None and not pixmap.isNull() else QImage()
         pixmap = self.get_final_static_image()
         return pixmap.toImage() if pixmap is not None and not pixmap.isNull() else QImage()
 
@@ -19915,7 +21469,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
                 QToolTip.showText(QCursor.pos(), "正在识别文字，请稍候…", None, QRect(), 1500)
             return
 
-        image = self._current_capture_image(include_annotations=False)
+        image = self._current_capture_image(include_annotations=True)
         if image.isNull():
             if on_error:
                 on_error("截图区域无效")
@@ -20030,8 +21584,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
 
     def _text_widget_rect(self, char_rect):
         sx, sy, ox, oy = self._text_geometry()
-        return QRect(ox + int(char_rect.left() * sx), oy + int(char_rect.top() * sy),
-                     max(1, int(char_rect.width() * sx)), max(1, int(char_rect.height() * sy)))
+        return ocr_doc_widget_rect(char_rect, sx, sy, ox, oy)
 
     def _text_char_at(self, pos):
         if not self._text_doc_ready():
@@ -20039,7 +21592,10 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         sx, sy, ox, oy = self._text_geometry()
         if sx <= 0 or sy <= 0:
             return None
-        return ocr_doc_char_at(self._ocr_doc, (pos.x() - ox) / sx, (pos.y() - oy) / sy)
+        return ocr_doc_char_at(
+            self._ocr_doc, (pos.x() - ox) / sx, (pos.y() - oy) / sy,
+            source_image=self._ocr_doc_image
+        )
 
     def _schedule_auto_text_ocr(self):
         if self._valid_capture_selection():
@@ -20099,6 +21655,14 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
 
     def _invalidate_text_doc(self):
         self._ocr_generation += 1
+        old_w = getattr(self, "_ocr_doc_worker", None)
+        if old_w is not None:
+            try:
+                old_w.cancel()
+            except Exception:
+                pass
+            self._ocr_doc_worker = None
+        self._ocr_running = False
         self._ocr_waiters = []
         self._auto_ocr_pending = False
         self._ocr_doc = None
@@ -20133,13 +21697,16 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         return ocr_doc_flat(self._ocr_doc, row_indices)
 
     def _text_index_at(self, pos, row_indices=None):
-        """把鼠标位置映射成阅读顺序中的字符索引，用于像文本编辑器一样线性选取。"""
+        """把鼠标位置映射成阅读顺序中的插入点 (row_idx, caret_offset)，与贴图共用同一套规则。"""
         if not self._text_doc_ready():
             return None
         sx, sy, ox, oy = self._text_geometry()
         if sx <= 0 or sy <= 0:
             return None
-        return ocr_doc_index_at(self._ocr_doc, (pos.x() - ox) / sx, (pos.y() - oy) / sy, row_indices)
+        return ocr_doc_caret_at(
+            self._ocr_doc, (pos.x() - ox) / sx, (pos.y() - oy) / sy,
+            row_indices=row_indices, source_image=self._ocr_doc_image
+        )
 
     def _start_text_selection(self, pos):
         self.drag_mode = None
@@ -20164,17 +21731,12 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         if self._ocr_doc is None or self._text_sel_start_index is None:
             return
         row_indices = self._text_column_rows(pos)
-        end_index = self._text_index_at(pos, row_indices)
-        if end_index is None:
+        end_caret = self._text_index_at(pos, row_indices)
+        if end_caret is None:
             return
-        flat = self._text_flat(row_indices)
-        try:
-            a = flat.index(self._text_sel_start_index)
-            b = flat.index(end_index)
-        except ValueError:
-            return
-        lo, hi = (a, b) if a <= b else (b, a)
-        self._text_selected = set(flat[lo:hi + 1])
+        self._text_selected = ocr_doc_select_between_carets(
+            self._ocr_doc, self._text_sel_start_index, end_caret, row_indices=row_indices
+        )
         self.update()
 
     def _finish_text_selection(self, pos):
@@ -20327,7 +21889,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         self._enter_modal_layer()
         dlg = None
         try:
-            dlg = OcrResultDialog(text, self, ocr_doc=sub_doc)
+            dlg = OcrResultDialog(text, self, ocr_doc=sub_doc, auto_translate=True)
             self._active_ocr_dialog = dlg
             exec_dialog_nonmodal(dlg)
         finally:
@@ -20532,7 +22094,8 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             codes = detect_codes_in_image(img_for_code)
             dlg = OcrResultDialog(
                 text, self, detected_codes=codes,
-                source_image=img_for_code.toImage() if img_for_code and not img_for_code.isNull() else None
+                source_image=img_for_code.toImage() if img_for_code and not img_for_code.isNull() else None,
+                auto_translate=True,
             )
             self._active_ocr_dialog = dlg
             exec_dialog_nonmodal(dlg)
@@ -20560,8 +22123,9 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         h = max(64, h)
         self.recording_target_rect = QRect(target_rect.x(), target_rect.y(), w, h)
 
-        # 全屏录制时完全不显示全屏大红框，保持屏幕纯净无干扰；仅在局部选区录制时显示外扩取景框
-        screen_geom = QApplication.primaryScreen().geometry()
+        # 全屏录制时完全不显示全屏大红框，保持屏幕纯净无干扰；按目标所在屏幕或虚拟桌面判断
+        tgt_screen = QApplication.screenAt(self.recording_target_rect.center()) or QApplication.primaryScreen()
+        screen_geom = tgt_screen.geometry() if tgt_screen else QRect(0, 0, 1920, 1080)
         is_fullscreen = (w >= screen_geom.width() - 8 and h >= screen_geom.height() - 8)
         if not is_fullscreen:
             self.recording_border = RecordBorderFrame(self.recording_target_rect)
@@ -20572,6 +22136,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         self.recording_toolbar.stop_requested.connect(self._on_stop_record)
         self.recording_toolbar.pause_toggled.connect(self._on_pause_record)
         self.recording_toolbar.cancel_requested.connect(self._on_cancel_record)
+        self.recording_toolbar.esc_requested.connect(self._on_record_esc)
         self.recording_toolbar.quality_changed.connect(self._on_recording_quality_changed)
         if self.hotkey_listener is not None and hasattr(self.hotkey_listener, "register_recording_esc_hotkey"):
             self.hotkey_listener.register_recording_esc_hotkey()
@@ -20579,17 +22144,53 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
     def _on_recording_quality_changed(self, quality_key):
         self.recording_quality_key = quality_key
 
+    def _retire_recording_thread(self, thread, delete_temp=False):
+        """确保后台录屏线程完全退出后再删除临时文件并释放 QThread 对象，绝不悬空或崩溃。"""
+        if thread is None:
+            return
+        if self.recording_thread is thread:
+            self.recording_thread = None
+
+        def _cleanup_after_exit(t=thread, rm_tmp=delete_temp):
+            if rm_tmp:
+                tp = getattr(t, "temp_video_path", None)
+                if tp and os.path.exists(tp):
+                    try:
+                        os.remove(tp)
+                    except OSError:
+                        pass
+            if t in self._retired_recording_threads:
+                self._retired_recording_threads.remove(t)
+            try:
+                t.deleteLater()
+            except RuntimeError:
+                pass
+
+        if not thread.isRunning():
+            _cleanup_after_exit()
+            return
+        if thread not in self._retired_recording_threads:
+            self._retired_recording_threads.append(thread)
+        try:
+            thread.finished.connect(_cleanup_after_exit)
+        except Exception:
+            pass
+
     def _on_start_record(self):
         if not self.recording_target_rect:
             return
         if self.recording_thread and self.recording_thread.isRunning():
             return
+        if any(t.isRunning() for t in self._retired_recording_threads):
+            QToolTip.showText(QCursor.pos(), "上一次录屏正在收尾，请稍候…", None, QRect(), 1500)
+            return
 
-        self.recording_thread = ScreenRecorderThread(self.recording_target_rect, self.recording_quality_key)
-        self.recording_thread.time_tick.connect(self.recording_toolbar.update_timer)
-        self.recording_thread.recording_finished.connect(self._on_recording_finished)
-        self.recording_thread.error_occurred.connect(self._on_recording_error)
-        self.recording_thread.start()
+        thread = ScreenRecorderThread(self.recording_target_rect, self.recording_quality_key)
+        self.recording_thread = thread
+        thread.time_tick.connect(self.recording_toolbar.update_timer)
+        thread.recording_finished.connect(lambda info, t=thread: self._on_recording_finished(info, t))
+        thread.error_occurred.connect(lambda err, t=thread: self._on_recording_error(err, t))
+        thread.start()
 
         if self.recording_border:
             self.recording_border.set_recording(True)
@@ -20605,7 +22206,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
 
     def _on_stop_record(self):
         try:
-            if self.recording_thread and self.recording_thread.isRunning():
+            if self.recording_thread and not self.recording_thread.is_stop_requested():
                 self.recording_thread.stop()
                 if self.recording_border:
                     self.recording_border.set_recording(False)
@@ -20614,40 +22215,72 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         except Exception as e:
             logging.error("_on_stop_record 异常: %s", e, exc_info=True)
 
-    def _on_cancel_record(self):
+    def _on_record_esc(self):
+        """录屏期间按 Esc：若已有录制内容，优先停止并进入预览，绝不静默丢片。"""
+        thread = self.recording_thread
+        has_recorded_content = (
+            thread is not None
+            and (getattr(thread, "frame_count", 0) > 0 or getattr(thread, "duration", 0.0) > 0.0)
+        )
+        if has_recorded_content:
+            if thread.isRunning():
+                self._on_stop_record()
+            return
+        self._on_cancel_record(confirm_if_recorded=False)
+
+    def _on_cancel_record(self, confirm_if_recorded=True):
+        thread = self.recording_thread
+        if (
+            confirm_if_recorded
+            and thread is not None
+            and (getattr(thread, "frame_count", 0) > 0 or getattr(thread, "duration", 0.0) > 0.0)
+        ):
+            was_paused = getattr(thread, "is_paused", False)
+            if not was_paused:
+                thread.pause()
+            ans = QMessageBox.question(
+                None,
+                "取消录屏",
+                "当前已有录制内容，确定要放弃本次录制吗？\n选择「否」将停止录制并进入导出预览。",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                QMessageBox.No,
+            )
+            if ans == QMessageBox.Cancel:
+                if not was_paused:
+                    thread.resume()
+                return
+            if ans == QMessageBox.No:
+                self._on_stop_record()
+                return
+
         try:
-            if self.recording_thread and self.recording_thread.isRunning():
-                try:
-                    self.recording_thread.recording_finished.disconnect()
-                except (TypeError, RuntimeError):
-                    pass
-                try:
-                    self.recording_thread.error_occurred.disconnect()
-                except (TypeError, RuntimeError):
-                    pass
-                self.recording_thread.stop()
-                self.recording_thread.wait(2000)
-                if self.recording_thread.temp_video_path and os.path.exists(self.recording_thread.temp_video_path):
+            if thread is not None:
+                for sig in (thread.time_tick, thread.recording_finished, thread.error_occurred):
                     try:
-                        os.remove(self.recording_thread.temp_video_path)
-                    except Exception:
+                        sig.disconnect()
+                    except (TypeError, RuntimeError):
                         pass
+                thread.cancel()
+                if thread.isRunning():
+                    thread.wait(5000)
         except Exception as e:
             logging.error("_on_cancel_record 异常: %s", e, exc_info=True)
         finally:
-            self.recording_thread = None
+            self._retire_recording_thread(thread, delete_temp=True)
             self._cleanup_recording_ui()
 
-    def _on_recording_finished(self, info):
+    def _on_recording_finished(self, info, thread=None):
+        target_thread = thread if thread is not None else self.recording_thread
+        if target_thread is not None and target_thread is not self.recording_thread:
+            self._retire_recording_thread(target_thread, delete_temp=False)
+            return
         logging.info("录屏完成信号到达，正在清理录制UI并安全同步线程生命周期...")
         try:
-            if self.recording_thread is not None:
-                self.recording_thread.wait(3000)
-                self.recording_thread = None
+            if target_thread is not None and target_thread.isRunning():
+                target_thread.wait(5000)
         except Exception as e:
             logging.error("等待录屏线程结束失败: %s", e, exc_info=True)
-            self.recording_thread = None
-
+        self._retire_recording_thread(target_thread, delete_temp=False)
         self._cleanup_recording_ui()
 
         video_path = info.get('video_path', '')
@@ -20664,14 +22297,18 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             logging.error("打开 RecordingExportDialog 异常: %s", e, exc_info=True)
             QMessageBox.critical(None, "导出错误", f"无法打开录屏导出窗口:\n{e}")
 
-    def _on_recording_error(self, err_msg):
+    def _on_recording_error(self, err_msg, thread=None):
+        target_thread = thread if thread is not None else self.recording_thread
+        if target_thread is not None and target_thread is not self.recording_thread:
+            self._retire_recording_thread(target_thread, delete_temp=True)
+            return
         logging.error("录屏错误信号到达: %s", err_msg)
         try:
-            if self.recording_thread is not None:
-                self.recording_thread.wait(2000)
-                self.recording_thread = None
+            if target_thread is not None and target_thread.isRunning():
+                target_thread.wait(3000)
         except Exception:
-            self.recording_thread = None
+            pass
+        self._retire_recording_thread(target_thread, delete_temp=True)
         self._cleanup_recording_ui()
         QMessageBox.critical(None, "录屏错误", f"屏幕录制出现错误:\n{err_msg}")
 
@@ -20840,9 +22477,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
     def sample_screen_color(self, pos):
         if not hasattr(self, 'original_screen_image'):
             return QColor(0, 0, 0)
-        x = max(0, min(pos.x(), self.original_screen_image.width() - 1))
-        y = max(0, min(pos.y(), self.original_screen_image.height() - 1))
-        return self.original_screen_image.pixelColor(x, y)
+        return _pixmap_pixel_at_logical(self.original_screen_image, getattr(self, 'original_screen', None), pos)
 
     def format_color_value(self, color):
         if self.color_output_hex:
@@ -21745,7 +23380,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
                     item, discarded = self._finish_active_temp_edit()
                     if discarded:
                         self.update_undo_redo_states()
-                    elif item is not None and item.get('type') in ('MOSAIC_BLUR', 'BLUR_STROKE'):
+                    elif item is not None:
                         self._invalidate_text_doc()
                         self._schedule_auto_text_ocr()
                     self.show_toolbar()
@@ -21760,12 +23395,21 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
 
                     if self.current_tool == 'OCR' and getattr(self, 'ocr_rect', None):
                         if self.ocr_rect.width() > 10 and self.ocr_rect.height() > 10:
-                            sub_pixmap = self._crop_selection_content(self.ocr_rect)
+                            sub_pixmap = self._crop_composited_selection(self.ocr_rect)
+                            old_ow = getattr(self, "ocr_worker", None)
+                            if old_ow is not None:
+                                try:
+                                    old_ow.cancel()
+                                    old_ow.ocr_done.disconnect()
+                                except Exception:
+                                    pass
+                                self.ocr_worker = None
                             self.btn_ocr.setText("🔤 识别中...")
                             ocr_img = sub_pixmap.toImage()
-                            self.ocr_worker = OcrWorker(ocr_img, use_ai=load_settings().get("use_ai_ocr", False))
-                            self.ocr_worker.ocr_done.connect(self.show_ocr_result)
-                            self.ocr_worker.start()
+                            worker = OcrWorker(ocr_img, use_ai=load_settings().get("use_ai_ocr", False))
+                            self.ocr_worker = worker
+                            worker.ocr_done.connect(lambda text, _w=worker: self.show_ocr_result(text, _w))
+                            worker.start()
 
                         self.ocr_rect = None
                         self.update()
@@ -21796,17 +23440,26 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
                 elif self.current_tool in ['RECTANGLE', 'LINE', 'ELLIPSE', 'STEP']:
                     if len(self.edits) > 0 and self.edits[-1].get('temp'):
                         self.edits[-1]['temp'] = False
+                    self._invalidate_text_doc()
+                    self._schedule_auto_text_ocr()
                     self.show_toolbar()
                 else:
                     self.show_toolbar()
 
-    def show_ocr_result(self, text):
-        self.btn_ocr.setText("🔤 识别")
-        worker = getattr(self, "ocr_worker", None)
-        codes = getattr(worker, "detected_codes", []) if worker is not None else []
-        doc = getattr(worker, "ocr_doc", None) if worker is not None else None
-        src_img = getattr(worker, "image", None) if worker is not None else None
-        warn = getattr(worker, "ocr_warning", "") if worker is not None else ""
+    def show_ocr_result(self, text, worker=None):
+        if worker is not None and worker is not getattr(self, "ocr_worker", None):
+            return
+        active_w = worker if worker is not None else getattr(self, "ocr_worker", None)
+        self.ocr_worker = None
+        try:
+            if hasattr(self, "btn_ocr") and self.btn_ocr is not None:
+                self.btn_ocr.setText("🔤 识别")
+        except RuntimeError:
+            pass
+        codes = getattr(active_w, "detected_codes", []) if active_w is not None else []
+        doc = getattr(active_w, "ocr_doc", None) if active_w is not None else None
+        src_img = getattr(active_w, "image", None) if active_w is not None else None
+        warn = getattr(active_w, "ocr_warning", "") if active_w is not None else ""
         if not text and not codes:
             QMessageBox.information(self, "OCR 结果", "未能识别到文字或二维码，请重试。")
         else:
@@ -21883,17 +23536,20 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         self.crop_ratio = ratio
         if self.crop_rect and ratio:
             rw, rh = ratio
-            target = rw / rh
-            w = self.crop_rect.width()
-            h = int(w / target)
+            target = float(rw) / float(rh)
             bounds = self.selection_rect
-            if bounds.contains(QRect(self.crop_rect.left(), self.crop_rect.top(), w, h)):
-                self.crop_rect.setHeight(h)
-            else:
-                h = self.crop_rect.height()
-                w = int(h * target)
-                if bounds.contains(QRect(self.crop_rect.left(), self.crop_rect.top(), w, h)):
-                    self.crop_rect.setWidth(w)
+            cx = self.crop_rect.center().x()
+            cy = self.crop_rect.center().y()
+            max_w, max_h = bounds.width(), bounds.height()
+            w = min(self.crop_rect.width(), max_w, int(math.floor(max_h * target)))
+            h = int(round(w / target))
+            if h > max_h:
+                h = max_h
+                w = int(round(h * target))
+            if w >= CROP_MIN_SIZE and h >= CROP_MIN_SIZE:
+                nx = max(bounds.left(), min(bounds.left() + max_w - w, cx - w // 2))
+                ny = max(bounds.top(), min(bounds.top() + max_h - h, cy - h // 2))
+                self.crop_rect = QRect(nx, ny, w, h)
             self._update_crop_toolbar_pos()
             self.update()
 
@@ -21944,17 +23600,28 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             draw_all_edits(painter, edits, rot, offset, base_origin=base_origin)
             painter.end()
             return base_image
-        base_image = self.original_screen.copy(self.selection_rect)
+        base_image = _pixmap_copy_logical(self.original_screen, self.selection_rect)
+        if base_image.isNull():
+            return QPixmap()
+        if not self.edits:
+            return base_image
+        sel = self.selection_rect
         painter = QPainter(base_image)
-        draw_all_edits(painter, self.edits, self.original_screen, self.selection_rect.topLeft())
+        painter.setRenderHint(QPainter.Antialiasing)
+        if base_image.size() != sel.size() and sel.width() > 0 and sel.height() > 0:
+            scaled_edits = scale_edits(self.edits, sel.topLeft(), sel.size(), QPoint(0, 0), base_image.size())
+            draw_all_edits(painter, scaled_edits, base_image, QPoint(0, 0), base_origin=QPoint(0, 0))
+        else:
+            draw_all_edits(painter, self.edits, self.original_screen, sel.topLeft())
         painter.end()
         return base_image
 
-    def add_to_capture_history(self, pixmap, pos=None, is_pinned=False, pin_window=None, zoom_factor=1.0):
-        """统一管理截图与贴图历史，支持去重和顺序维护 (LIFO 栈顶在末尾)"""
+    def add_to_capture_history(self, pixmap, pos=None, is_pinned=False, pin_window=None, zoom_factor=1.0, history_id=None):
+        """统一管理截图与贴图历史，支持去重、历史 ID 关联与顺序维护 (LIFO 栈顶在末尾)"""
         if self.parent_tool is not None:
             return self.root_tool.add_to_capture_history(
-                pixmap, pos=pos, is_pinned=is_pinned, pin_window=pin_window, zoom_factor=zoom_factor
+                pixmap, pos=pos, is_pinned=is_pinned, pin_window=pin_window,
+                zoom_factor=zoom_factor, history_id=history_id,
             )
         if pixmap is None or pixmap.isNull():
             return None
@@ -21962,12 +23629,17 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             pos = QCursor.pos()
 
         key = pixmap.cacheKey()
+        img_digest = CaptureHistoryManager._compute_pixmap_digest(pixmap)
         for item in self.capture_history:
             if item['pixmap'].cacheKey() == key:
                 item['pos'] = pos
                 item['zoom_factor'] = zoom_factor
                 item['is_pinned'] = is_pinned
                 item['pin_window'] = pin_window
+                if history_id:
+                    item['history_id'] = history_id
+                if img_digest and not item.get('img_digest'):
+                    item['img_digest'] = img_digest
                 item['timestamp'] = time.time()
                 self.capture_history.remove(item)
                 self.capture_history.append(item)
@@ -21979,12 +23651,39 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             'zoom_factor': zoom_factor,
             'is_pinned': is_pinned,
             'pin_window': pin_window,
+            'history_id': history_id,
+            'img_digest': img_digest,
             'timestamp': time.time()
         }
         self.capture_history.append(item)
         if len(self.capture_history) > 30:
             self.capture_history.pop(0)
         return item
+
+    def purge_capture_history(self, history_ids=None, clear_all=False, img_digests=None):
+        """删除或清空磁盘历史时同步清理对应的 F3 内存历史，不影响当前仍打开的桌面贴图。"""
+        if self.parent_tool is not None:
+            return self.root_tool.purge_capture_history(
+                history_ids=history_ids, clear_all=clear_all, img_digests=img_digests
+            )
+        id_set = set(history_ids or ())
+        digest_set = {d for d in (img_digests or ()) if d}
+        kept = []
+        for item in self.capture_history:
+            matched = clear_all or (item.get('history_id') in id_set) or (
+                item.get('img_digest') and item.get('img_digest') in digest_set
+            )
+            if not matched:
+                kept.append(item)
+                continue
+            # 若该条目的贴图仍在桌面上活跃使用，不关闭贴图，仅标记其历史已被删除避免关窗后重新进入 F3 恢复
+            pw = item.get('pin_window')
+            if pw is not None:
+                try:
+                    pw._history_purged = True
+                except Exception:
+                    pass
+        self.capture_history = kept
 
     def create_pinned_window(self, pixmap, initial_pos=None, zoom_factor=1.0, ocr_doc=None):
         """创建贴图窗口并注册到历史与活跃贴图列表"""
@@ -22010,6 +23709,9 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
                 self.pinned_windows.remove(pin_window)
         except ValueError:
             pass
+
+        if getattr(pin_window, '_history_purged', False):
+            return
 
         target_item = None
         for item in self.capture_history:
@@ -22049,25 +23751,54 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         self.commit_text_edit()
         if getattr(self, '_rotation_preview_pixmap', None) is not None:
             self.commit_rotation_preview()
-        cached_doc = None
-        if (not self.edits and getattr(self, '_ocr_doc', None) is not None
-                and not self._ocr_doc.is_empty() and not getattr(self, '_rotated_base_pixmap', None)):
-            cached_doc = self._ocr_doc
         pixmap = self.get_final_static_image()
-        pos = self.selection_rect.topLeft()
-        self.create_pinned_window(pixmap, initial_pos=pos, zoom_factor=1.0, ocr_doc=cached_doc)
+        cached_doc = None
+        if (getattr(self, '_ocr_doc', None) is not None
+                and not self._ocr_doc.is_empty()
+                and self._ocr_doc_key == self._image_digest(pixmap.toImage())):
+            cached_doc = self._ocr_doc
+        pos = self.mapToGlobal(self.selection_rect.topLeft()) if hasattr(self, "mapToGlobal") else self.selection_rect.topLeft()
+        new_pin = self.create_pinned_window(pixmap, initial_pos=pos, zoom_factor=1.0, ocr_doc=cached_doc)
         try:
-            CaptureHistoryManager.get_instance().add_capture(pixmap, "pin")
+            hist_mgr = CaptureHistoryManager.get_instance()
+            hist_item = hist_mgr.add_capture(pixmap, "pin")
+            if hist_item is not None:
+                self.add_to_capture_history(
+                    pixmap, pos=new_pin.pos() if new_pin else pos,
+                    is_pinned=bool(new_pin), pin_window=new_pin,
+                    zoom_factor=getattr(new_pin, 'zoom_factor', 1.0),
+                    history_id=hist_item.get('id'),
+                )
+            elif hist_mgr.last_error:
+                QToolTip.showText(QCursor.pos(), f"⚠️ 历史记录保存失败：{hist_mgr.last_error}", None, QRect(), 3000)
             check_and_auto_save_capture(pixmap, prefix="pinned")
         except Exception as e:
             logging.error("保存历史或自动存盘失败: %s", e)
         self.hide_app(keep_history=False)
 
+    @staticmethod
+    def _is_pin_active_or_temp_hidden(pw):
+        """区分已关闭贴图与临时隐藏贴图（老板键隐藏/拖拽隐藏均视为仍存活，不被 F3 重建）。"""
+        if pw is None:
+            return False
+        if getattr(pw, "_pin_closed", False):
+            return False
+        if getattr(pw, "_boss_hidden", False) or getattr(pw, "_temp_hidden", False):
+            try:
+                _ = pw.isVisible()
+                return True
+            except RuntimeError:
+                return False
+        try:
+            return bool(pw.isVisible())
+        except RuntimeError:
+            return False
+
     def hotkey_pin(self):
         """F3 快捷键处理逻辑：
         1. 若正在截图中：直接把当前选区固定贴到屏幕上；
-        2. 若在桌面状态：按 LIFO 逆序恢复最近关闭或尚未贴出的历史贴图；
-        3. 若历史贴图全已在屏幕上或历史为空：尝试从剪贴板贴图；
+        2. 若在桌面状态：按 LIFO 逆序恢复最近关闭或尚未贴出的历史贴图（老板键临时隐藏的贴图不会被重建）；
+        3. 若历史贴图全已在屏幕上/临时隐藏或历史为空：尝试从剪贴板贴图；
         4. 若均无可用图片：弹出友好浮动提示。
         """
         if self.parent_tool is None:
@@ -22079,28 +23810,16 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             self.pin_image()
             return
 
-        # 1. 清理已销毁或已隐藏的贴图引用
-        alive_pinned = []
-        for pw in self.pinned_windows:
-            try:
-                if pw.isVisible():
-                    alive_pinned.append(pw)
-            except RuntimeError as e:
-                logging.debug("检查贴图窗口可见性时对象已释放: %s", e)
+        # 1. 仅清理真正销毁/已关闭的贴图引用，保留老板键临时隐藏的贴图
+        alive_pinned = [pw for pw in self.pinned_windows if self._is_pin_active_or_temp_hidden(pw)]
         self.pinned_windows = alive_pinned
 
-        # 2. 从栈顶（队尾）逆序扫描，寻找最近关闭的贴图或尚未贴出的历史项
+        # 2. 从栈顶（队尾）逆序扫描，寻找真正已关闭或尚未贴出的历史项（跳过老板键临时隐藏中的贴图）
         target_item = None
         for i in range(len(self.capture_history) - 1, -1, -1):
             item = self.capture_history[i]
             pw = item.get('pin_window')
-            is_still_alive = False
-            if pw is not None:
-                try:
-                    is_still_alive = pw.isVisible()
-                except RuntimeError:
-                    is_still_alive = False
-
+            is_still_alive = self._is_pin_active_or_temp_hidden(pw)
             if not item.get('is_pinned', False) or not is_still_alive:
                 target_item = item
                 break
@@ -22141,12 +23860,18 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         pixmap = self.get_final_static_image()
         pos = self.selection_rect.topLeft()
         QApplication.clipboard().setPixmap(pixmap)
-        self.add_to_capture_history(pixmap, pos=pos, is_pinned=False)
+        hist_id = None
         try:
-            CaptureHistoryManager.get_instance().add_capture(pixmap, "copy")
+            hist_mgr = CaptureHistoryManager.get_instance()
+            hist_item = hist_mgr.add_capture(pixmap, "copy")
+            if hist_item is not None:
+                hist_id = hist_item.get('id')
+            elif hist_mgr.last_error:
+                QToolTip.showText(QCursor.pos(), f"⚠️ 历史记录保存失败：{hist_mgr.last_error}", None, QRect(), 3000)
             check_and_auto_save_capture(pixmap, prefix="capture")
         except Exception as e:
             logging.error("保存历史或自动存盘失败: %s", e)
+        self.add_to_capture_history(pixmap, pos=pos, is_pinned=False, history_id=hist_id)
         print("Copied to clipboard!")
         self.hide_app(keep_history=False)
 
@@ -22256,9 +23981,10 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         # 记录检查时间，网络失败也不会每次启动都重试
         save_settings({"last_update_check": time.time()})
         logging.info("检查更新开始 (manual=%s)", manual)
+        self._current_check_manual = bool(manual)
         self._update_thread = UpdateChecker(manual=manual)
         self._update_thread.checked.connect(
-            lambda info, err, m=manual: self._on_update_checked(info, err, m)
+            lambda status, info, msg, m=manual: self._on_update_checked(status, info, msg, m)
         )
         self._update_thread.finished.connect(self._on_update_thread_finished)
         self._update_thread.start()
@@ -22282,10 +24008,11 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         self._update_thread = None
         self._retired_update_threads.append(thread)
         thread.finished.connect(lambda t=thread: self._retire_update_thread(t))
-        manual = self._manual_check_pending
+        manual = bool(getattr(self, "_current_check_manual", False) or self._manual_check_pending)
+        self._current_check_manual = False
         self._manual_check_pending = False
         if manual:
-            QMessageBox.warning(None, "检查更新超时", "连接 GitHub 超时，请检查网络后重试。")
+            QMessageBox.warning(None, "检查更新超时", "连接 GitHub 超时（15 秒），请检查网络或代理设置后重试。")
 
     def _retire_update_thread(self, thread):
         if thread in self._retired_update_threads:
@@ -22299,19 +24026,27 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         if thread is not None:
             thread.deleteLater()
 
-    def _on_update_checked(self, info, error, manual):
+    def _on_update_checked(self, status, info, message, manual):
         self._update_watchdog.stop()
-        manual = manual or self._manual_check_pending
+        manual = bool(manual or getattr(self, "_current_check_manual", False) or self._manual_check_pending)
+        self._current_check_manual = False
         self._manual_check_pending = False
-        logging.info("检查更新完成: info=%s error=%s", info.version if info else None, error or "")
-        if error:
-            logging.warning("检查更新失败: %s", error)
+        logging.info("检查更新完成: status=%s info=%s msg=%s", status, info.version if info else None, message or "")
+        if status == "timeout":
             if manual:
-                QMessageBox.warning(None, "检查更新失败", f"无法检查更新：\n{error}")
+                QMessageBox.warning(None, "检查更新超时", message or "连接 GitHub 超时，请检查网络后重试。")
             return
-        if info is None:
+        if status == "asset_missing":
             if manual:
-                QMessageBox.information(None, "检查更新", f"当前已是最新版本 v{APP_VERSION}。")
+                QMessageBox.warning(None, "发布附件缺失", message or "最新 Release 缺少可用的安装包附件，请前往发布页检查。")
+            return
+        if status == "error":
+            if manual:
+                QMessageBox.warning(None, "检查更新失败", f"无法检查更新：\n{message}")
+            return
+        if status == "up_to_date" or info is None:
+            if manual:
+                QMessageBox.information(None, "检查更新", message or f"当前已是最新版本 v{APP_VERSION}。")
             return
         if not manual and load_settings().get("skipped_version", "") == info.version:
             return
@@ -22390,11 +24125,13 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
                 self._active_settings_dialog = None
 
     def start_scroll(self):
-        scroll_rect = QRect(self.selection_rect)
-        if scroll_rect.width() < SCROLL_MIN_CAPTURE_SIZE or scroll_rect.height() < SCROLL_MIN_CAPTURE_SIZE:
+        local_rect = QRect(self.selection_rect)
+        if local_rect.width() < SCROLL_MIN_CAPTURE_SIZE or local_rect.height() < SCROLL_MIN_CAPTURE_SIZE:
             QMessageBox.information(self, "Scroll Capture", "Please select a larger area before starting scroll capture.")
             self.set_tool(None, self.btn_scroll)
             return
+        global_origin = self.mapToGlobal(local_rect.topLeft())
+        scroll_rect = QRect(global_origin, local_rect.size())
 
         self.hide_app(keep_history=False)
         getattr(self, "root_tool", self)._begin_scroll_session(scroll_rect)
@@ -22479,7 +24216,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             or self.recording_toolbar is not None
             or self.recording_border is not None
         ):
-            self._on_cancel_record()
+            self._on_record_esc()
         elif self.scroll_thread and self.scroll_thread.is_recording:
             self.scroll_thread.stop()
             # ESC 取消：不拼接
@@ -22526,10 +24263,21 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
 
             base_img, stats = stitch_fixed_step_scroll_images(frames)
             if base_img is None:
-                QMessageBox.information(self, "Scroll Capture", "The captured frames could not be stitched.")
+                QMessageBox.information(self, "Scroll Capture", "未能拼接捕获到的滚动画面，请放慢滚动速度或缩小动态区域后重试。")
                 return
 
             logging.info("滚动截图全内存拼接完成: %s", stats)
+            low_cnt = int(stats.get("low_confidence_frames", 0) or stats.get("fallbacks", 0) or 0)
+            if low_cnt > 0:
+                ans = QMessageBox.warning(
+                    self,
+                    "长截图拼接置信度偏低",
+                    f"检测到 {low_cnt} 帧滚动画面重叠匹配度偏低（可能是动态内容、悬浮栏或滚动过快导致），可能存在接缝错位。\n\n是否仍打开拼接结果预览？",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.Yes,
+                )
+                if ans != QMessageBox.Yes:
+                    return
             preview = ImageEditorDialog(base_img, getattr(self, "root_tool", self))
             preview.exec_nonmodal()
         except Exception as e:
@@ -22821,7 +24569,67 @@ def _signal_running_instance_to_capture():
     return False
 
 
+def check_local_ocr_dependencies():
+    """检查干净 Windows 环境下的本地 OCR 与构建/更新依赖（RapidOCR、Windows OCR、Tesseract 语言包、Updater.exe）。"""
+    report = {
+        "rapidocr": {"available": False, "detail": ""},
+        "windows_ocr": {"available": False, "languages": [], "detail": ""},
+        "tesseract": {
+            "available": False,
+            "cmd": TESSERACT_CMD,
+            "tessdata": os.environ.get("TESSDATA_PREFIX", ""),
+            "languages": [],
+            "missing_recommended": [],
+            "detail": "",
+        },
+        "updater_exe": {"available": False, "path": find_updater_executable() or ""},
+    }
+    try:
+        import importlib.util
+        if importlib.util.find_spec("rapidocr_onnxruntime") is not None:
+            report["rapidocr"]["available"] = True
+            report["rapidocr"]["detail"] = "rapidocr_onnxruntime 已安装"
+        else:
+            report["rapidocr"]["detail"] = "未安装 rapidocr_onnxruntime"
+    except Exception as e:
+        report["rapidocr"]["detail"] = str(e)
+
+    try:
+        import winsdk.windows.media.ocr as wocr
+        langs = [l.language_tag for l in wocr.OcrEngine.available_recognizer_languages]
+        report["windows_ocr"]["available"] = len(langs) > 0
+        report["windows_ocr"]["languages"] = langs
+        report["windows_ocr"]["detail"] = (
+            f"可用语言: {', '.join(langs)}" if langs else "winsdk 已安装，但系统未安装 Windows OCR 语言包"
+        )
+    except Exception as e:
+        report["windows_ocr"]["detail"] = f"可选依赖 winsdk 不可用（{e}）"
+
+    tess_exists = bool(TESSERACT_CMD and os.path.isfile(TESSERACT_CMD))
+    report["tesseract"]["available"] = tess_exists
+    if tess_exists:
+        tessdata = os.environ.get("TESSDATA_PREFIX") or os.path.join(os.path.dirname(TESSERACT_CMD), "tessdata")
+        report["tesseract"]["tessdata"] = tessdata
+        installed = []
+        if os.path.isdir(tessdata):
+            installed = sorted(f[:-12] for f in os.listdir(tessdata) if f.endswith(".traineddata"))
+        report["tesseract"]["languages"] = installed
+        recommended = ["chi_sim", "eng", "tha", "vie", "fil"]
+        report["tesseract"]["missing_recommended"] = [l for l in recommended if l not in installed]
+        report["tesseract"]["detail"] = f"已就绪 ({len(installed)} 个语言包)"
+    else:
+        report["tesseract"]["missing_recommended"] = ["chi_sim", "eng", "tha", "vie", "fil"]
+        report["tesseract"]["detail"] = "未找到 tesseract.exe（仅影响小语种/逐字细化，RapidOCR 仍可正常离线识别中英）"
+
+    report["updater_exe"]["available"] = bool(report["updater_exe"]["path"])
+    return report
+
+
 if __name__ == '__main__':
+    if "--check-deps" in sys.argv[1:]:
+        rep = check_local_ocr_dependencies()
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+        sys.exit(0)
     app = None
     single_instance_listener = None
     try:

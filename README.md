@@ -8,16 +8,16 @@
 - 📌 **贴图** — 截图结果贴在屏幕上，支持缩放、旋转/重置、点击穿透（「👻 穿透中 / 🔓 取消穿透」可控退出胶囊）、折叠为紧凑标签并点击展开、桌面贴图边框全局开关；支持**贴图内直接划词取字**（`T` 键切换或按住 `Shift` 拖选）；支持窗口置顶与 `PinnedWindowBadge` 图钉角标实时跟踪
 - 🗄️ **贴图储藏柜 (Pin Drawer)** — 灰金毛玻璃风格长条抽屉，支持多图自适应两行/滚动展示（不裁切不挤丢）、内部排序防裁剪、外部直拖入柜；支持 `Ctrl+V` 直接粘贴剪贴板图片入柜、悬停卡片快速看大图、拖出时 **右键一键切换「PNG 文件 ↔ 桌面贴图」**（切为文件时同步写入系统剪贴板）；`Ctrl+1` 全局开关防误触，本地持久化存储
 - 📝 **文本抽屉 (Text Drawer)** — 屏幕右侧贴图抽屉下方的独立冰晶毛玻璃富文本抽屉（与贴图抽屉互斥展开），支持存放纯文本、带格式富文本（粗体/颜色/高亮/字号/链接）、Emoji 及图文内容；支持 **悬停放大毛玻璃预览**、**单击直接复制**、**按住拖出直投外部对话框**（默认拖出保留、拖动默认不同步剪贴板，均可在设置调节，且绝不自动模拟粘贴）、**右键内置富文本与 Emoji 编辑器**、置顶常用、内部拖拽排序、外部拖入与悬停 `Ctrl+V` 入柜；`Ctrl+2` 全局开关，本地持久化存储
-- 🎥 **屏幕录制** — 区域录屏与全屏录制，搭载真毛玻璃悬浮控制条，支持高分屏与多屏物理像素精准抓屏防黑边、帧率/清晰度切换、`Esc` 快捷退出、摄像头画中画、自适应视频宽高比导出预览与 MP4/GIF 高清导出
+- 🎥 **屏幕录制** — 区域录屏与全屏录制，搭载毛玻璃悬浮控制条，支持高分屏与多屏物理像素抓屏、帧率/清晰度切换、录制中有内容时按 `Esc` 优先停止进入预览、自适应宽高比导出预览、MP4（AVI 回退时真转码或按 `.avi` 原容器另存）与后台内存受控 GIF 导出
 - 📜 **滚动长截图** — 自动滚动并拼接长页面
 - ✏️ **全功能标注与图片编辑预览** — 全套极简线框矢量图标（曜石黑 × 香槟金高对比配色），截图实时编辑栏与独立「图片编辑与预览」窗口均配备完整二级选项菜单，支持矩形/椭圆（无填充/边框填充/实心填充、圆角、色板）、直线（实线/虚线）、独立箭头（单向/双向/无箭头）、画笔（自由曲线/直线）、荧光笔（宽/不透明度/圆平头）、序号步骤标注（递增与重置）、马赛克/高斯模糊（像素平滑/粒度/笔尖）、橡皮擦（拖擦一步撤销与清空全部）、内嵌比例裁剪、**图像旋转与翻转**（左转/右转 90°、180°、水平/垂直翻转、`-180° ~ +180°` 自由角度实时预览与标注/选区同步跟随）、**类 PPT 文本框编辑**（单击自动扩宽/近右边界自动折行、拖拽拉框定宽、8 向缩放控制柄与 `Ctrl` 四角等比缩放字号、盒选中态方向键微调及拖动平移不跳字）以及整图识别/一键翻译
 - 🗃️ **截图历史记录** — 非模态独立历史管理面板（不阻塞截图与桌面交互），支持查看、搜索、大图预览、直接拖出卡片并与右键切换「PNG 文件 ↔ 贴图」联动、重新编辑、复制与保存
 - ⚙️ **偏好设置面板** — 自定义全局与标注工具栏快捷键绑定、开机自启动开关、默认存储路径、多格式保存（PNG / JPG / WebP）与质量调节
-- 🔤 **OCR 文字识别** — RapidOCR + Windows 原生 OCR + Tesseract 多引擎融合，支持小字/深色模式增强、大图滑窗切片与中/英/泰/菲多语言识别
-- 🔎 **图上取字** — 截图及贴图内自动/按需识别文字，带状态提示胶囊（自动避让工具栏）与**选区悬浮快捷操作条**（支持复制、复制并退出、Excel 表格 TSV、局部翻译、打开链接及防误退右键菜单）；支持多栏隔离与跨栏表格拖拽、`Ctrl+C` / `Enter` 复制、双击整行复制与 `Ctrl+A` 全选；深色界面自动反色增强并保留词级对齐坐标
-- 🌐 **一键翻译** — 原生高分屏矢量画布实时绘制译文（支持滚轮缩放、`1:1` / 适应窗口、拖拽同步联动、「对比原图」透视与点击单段复制）；智能剥离图标与噪声、同列字号统一、选中高亮渐变无缝融入，支持「双栏对照」与「覆盖翻译」两种模式
-- 🤖 **AI 视觉与翻译** — 支持 **智谱 GLM（GLM-OCR / 视觉）**、**Google Gemini**、**OpenAI** 多模态文字识别，以及 **火山引擎方舟（豆包）**、**智谱 GLM**、**DeepSeek**、**Google Gemini**、**OpenAI**（含自定义 Base URL 兼容接口）智能翻译
-- 🌐 **在线翻译** — Google Translate + MyMemory 双通道翻译
+- 🔤 **OCR 文字识别** — 默认内置 RapidOCR 本地离线识别（纯取字/复制不自动联网）；可选配 Windows 原生 OCR（需安装 `winsdk` 与系统 OCR 语言包）与 Tesseract-OCR（支持中/英/泰/越/菲语言包及局部逐字细化）
+- 🔎 **图上取字** — 截图及贴图内共用插入点与半开区间划词取字，保留 OCR 原文（去图标和清噪声仅用于翻译视图），带状态提示胶囊与**选区悬浮快捷操作条**（复制、复制并退出、Excel 表格 TSV、局部翻译、打开链接）；支持多栏隔离、组合音标保护、`Ctrl+C` / `Enter` 复制、双击整行复制与 `Ctrl+A` 全选
+- 🌐 **一键翻译** — 原生高分屏矢量画布实时绘制译文（支持滚轮缩放、`1:1` / 适应窗口、拖拽同步联动、「对比原图」透视与点击单段复制）；智能剥离图标与噪声、同列字号统一，支持「双栏对照」与「覆盖翻译」两种模式
+- 🤖 **AI 视觉与翻译** — 支持 **智谱 GLM（GLM-OCR / 视觉）**、**Google Gemini**、**OpenAI** 多模态文字识别，以及 **火山引擎方舟（豆包）**、**智谱 GLM**、**DeepSeek**、**Google Gemini**、**OpenAI** 智能翻译（自定义端点默认强制 HTTPS，显式本机地址例外，且使用独立自定义密钥）
+- 🌐 **在线翻译** — 默认使用 Google Translate 单通道翻译（失败时提示错误，不默认将文本转发至其他第三方翻译服务）
 - ⌨️ **全局快捷键** — 默认 F1 截图 / F2 文字识别 / F3 贴图 / F4 录屏（可在设置中自定义），支持单实例二次启动直接唤醒截图与多层叠截图编辑
 
 ## 🚀 快速开始
@@ -27,21 +27,40 @@
 - **在线安装器（推荐，约 11 MB）**：下载 `Capture-Setup.exe`，双击选择安装目录后自动从 GitHub Releases 下载并校验安装最新版（支持创建桌面/开始菜单快捷方式）；
 - **绿色目录版（免安装）**：下载 `Capture-v*-Windows.zip`，解压后直接双击目录中的 `Capture.exe` 运行（目录版无需每次启动解压，冷启动更快）。
 
-### 从源码运行
+### 从源码运行与干净 Windows 依赖检查
 ```bash
-# 安装依赖
+# 1. 安装核心 Python 依赖（RapidOCR 为默认内置离线 OCR 引擎）
 pip install PyQt5 mss opencv-python-headless pillow numpy keyboard pytesseract rapidocr-onnxruntime
 
-# 运行
+# 2. 可选依赖：
+# - Windows 原生 OCR（仅在需要 Windows.Media.Ocr 互补时安装）：
+#   pip install winsdk
+#   并确保 Windows「设置 → 时间和语言 → 语言和区域」已安装对应 OCR 语言包（如 zh-Hans-CN、en-US）
+# - Tesseract-OCR（仅在需要泰语/越南语/菲律宾语离线识别或局部逐字框细化时安装）：
+#   安装 Windows 版 Tesseract-OCR（默认路径 C:\Program Files\Tesseract-OCR\tesseract.exe），
+#   并将对应 .traineddata 语言包（chi_sim / eng / tha / vie / fil）放入 tessdata 目录
+
+# 3. 干净 Windows 依赖自检（检查 RapidOCR、Windows OCR、Tesseract 语言包与 Updater.exe）
+python capture.py --check-deps
+
+# 4. 运行
 python capture.py
 ```
 
-### 打包目录版与在线安装器
-```bash
+### 打包目录版与在线安装器（请按顺序构建）
+`Capture.spec` 会把仓库根目录的 `Updater.exe` 打入产物，干净环境必须**先构建 `Updater.exe`**，再构建主程序和在线安装器：
+```powershell
+# 1. 先构建独立更新器并复制到仓库根目录
+python -m PyInstaller Updater.spec
+Copy-Item dist\Updater.exe .\Updater.exe -Force
+
+# 2. 再构建主程序目录版（依赖根目录的 Updater.exe）
 python -m PyInstaller Capture.spec
+
+# 3. 构建在线引导安装器
 python -m PyInstaller Installer.spec
 ```
-目录版产物位于 `dist/Capture/`（包含 `Capture.exe` 与 `_internal/` 依赖目录），在线安装器位于 `dist/Capture-Setup.exe`。
+目录版产物位于 `dist/Capture/`（包含 `Capture.exe`、`Updater.exe` 与 `_internal/` 依赖目录），在线安装器位于 `dist/Capture-Setup.exe`。
 
 ## ⌨️ 快捷键
 
@@ -99,11 +118,11 @@ GNU General Public License v3.0 (GPL-3.0) — 详见 [LICENSE](LICENSE) 与 [THI
 - `Updater.exe` 已内置在包内，不需要单独下载。
 
 发布新版本时：
-1. 修改 `capture.py` 顶部的 `APP_VERSION`（例如 `1.5.8`）；
-2. 若修改了 `updater.py`，先打包 `Updater.spec`，把 `dist/Updater.exe` 复制到仓库根目录；
-3. 打包 `Capture.spec`，得到目录版产物 `dist/Capture/`，并将其压缩为 `Capture-v1.5.8-Windows.zip`；
-4. 在 GitHub 创建 tag `v1.5.8` 和 Release，上传 `Capture-v1.5.8-Windows.zip`（如需兼容老版本单文件用户自动更新，也可在 `latest.json` 中同时提供 `zip_url` 与 `asset_url`）；
-5. 可选：上传 `latest.json`（应用优先读取它，读不到再走 GitHub API）。
+1. 修改 `capture.py` 顶部的 `APP_VERSION`（例如 `1.6.1`）；
+2. **先构建 `Updater.spec`**，将 `dist/Updater.exe` 复制到仓库根目录（`Capture.spec` 打包时必须存在该文件）；
+3. 打包 `Capture.spec`，得到目录版产物 `dist/Capture/`，并将其压缩为 `Capture-v1.6.1-Windows.zip`；
+4. 计算压缩包的 64 位 SHA256 摘要（自动更新与在线安装器均强制校验 SHA256，缺摘要将拒绝安装）；
+5. 在 GitHub 创建 tag 与 Release，上传 `Capture-v1.6.1-Windows.zip` 与包含 `zip_sha256` 的 `latest.json`。
 
 `latest.json` 示例：
 

@@ -571,17 +571,73 @@ class DrawerStorage:
             logging.error("加载抽屉持久化数据失败: %s", e, exc_info=True)
         return items
 
+    last_error = ""
+
+    @staticmethod
+    def _is_within_drawer_dir(path):
+        if not path:
+            return False
+        try:
+            base = os.path.abspath(DRAWER_DIR)
+            target = os.path.abspath(path)
+            return os.path.commonpath([base, target]) == base and target != base
+        except (ValueError, OSError):
+            return False
+
+    @staticmethod
+    def _atomic_save_pixmap(pixmap, dst_path):
+        parent = os.path.dirname(os.path.abspath(dst_path))
+        os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{dst_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            ok = bool(pixmap.save(tmp_path, "PNG"))
+            if not ok or not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) <= 0:
+                raise OSError(f"写入图片文件失败: {dst_path}")
+            os.replace(tmp_path, dst_path)
+            return True
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _atomic_write_json(dst_path, data):
+        parent = os.path.dirname(os.path.abspath(dst_path))
+        os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{dst_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, dst_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+
     @staticmethod
     def save_items(items):
-        DrawerStorage.ensure_dir()
+        DrawerStorage.last_error = ""
+        newly_created_files = []
         try:
+            DrawerStorage.ensure_dir()
             records = []
             for item in items:
                 if not item.filepath or not os.path.exists(item.filepath):
                     filename = f"{item.id}.png"
-                    item.filepath = os.path.join(DRAWER_DIR, filename)
-                    if item.pixmap and not item.pixmap.isNull():
-                        item.pixmap.save(item.filepath, "PNG")
+                    target_fp = os.path.join(DRAWER_DIR, filename)
+                    if not item.pixmap or item.pixmap.isNull():
+                        raise ValueError("贴图图像数据为空，无法保存")
+                    DrawerStorage._atomic_save_pixmap(item.pixmap, target_fp)
+                    item.filepath = target_fp
+                    newly_created_files.append(target_fp)
 
                 records.append({
                     'id': item.id,
@@ -592,20 +648,25 @@ class DrawerStorage:
                     'timestamp': item.timestamp
                 })
 
-            temp_index = INDEX_FILE + ".tmp"
-            with open(temp_index, 'w', encoding='utf-8') as f:
-                json.dump(records, f, ensure_ascii=False, indent=2)
-            if os.path.exists(INDEX_FILE):
-                os.remove(INDEX_FILE)
-            os.rename(temp_index, INDEX_FILE)
+            DrawerStorage._atomic_write_json(INDEX_FILE, records)
+            return True
         except Exception as e:
+            DrawerStorage.last_error = str(e)
+            for fp in newly_created_files:
+                try:
+                    if os.path.exists(fp):
+                        os.remove(fp)
+                except OSError:
+                    pass
             logging.error("保存抽屉持久化数据失败: %s", e, exc_info=True)
+            return False
 
     @staticmethod
     def remove_item_file(item):
         try:
-            if item.filepath and os.path.exists(item.filepath):
-                os.remove(item.filepath)
+            fp = getattr(item, "filepath", "") or ""
+            if fp and DrawerStorage._is_within_drawer_dir(fp) and os.path.exists(fp):
+                os.remove(fp)
         except Exception as e:
             logging.warning("删除抽屉本地缓存图片失败: %s", e)
 
@@ -1763,6 +1824,10 @@ class PinDrawerWindow(QWidget):
                 self.external_insert_slot = None
                 self._sync_expanded_layout(animate_width=True)
 
+    def _notify_save_error(self, action_desc):
+        err = DrawerStorage.last_error or "目录不可写或磁盘空间不足"
+        QMessageBox.warning(self, "抽屉保存失败", f"{action_desc}失败，原内容已保留：\n{err}")
+
     def on_external_pin_released(self, pin_win, global_pos):
         """当外部 PinnedWindow 释放鼠标时调用"""
         if not self.drawer_enabled:
@@ -1785,7 +1850,15 @@ class PinDrawerWindow(QWidget):
             new_item.target_y = ny
             self.items.insert(ins_slot, new_item)
 
-            DrawerStorage.save_items(self.items)
+            if not DrawerStorage.save_items(self.items):
+                if new_item in self.items:
+                    self.items.remove(new_item)
+                self.external_drag_pin = None
+                self.external_insert_slot = None
+                self._sync_expanded_layout(animate_width=False)
+                self.update()
+                self._notify_save_error("将贴图存入抽屉")
+                return False
 
             self.external_drag_pin = None
             self.external_insert_slot = None
@@ -1812,14 +1885,18 @@ class PinDrawerWindow(QWidget):
     def add_pin_directly(self, pin_win):
         """右键菜单一键直接存入抽屉"""
         if not pin_win or not pin_win.pixmap:
-            return
+            return False
         new_item = DrawerItem(
             item_id=None,
             pixmap=pin_win.pixmap,
             zoom_factor=getattr(pin_win, 'zoom_factor', 1.0)
         )
         self.items.append(new_item)
-        DrawerStorage.save_items(self.items)
+        if not DrawerStorage.save_items(self.items):
+            if new_item in self.items:
+                self.items.remove(new_item)
+            self._notify_save_error("将贴图存入抽屉")
+            return False
         new_slot = len(self.items) - 1
         self._recalc_expanded_width()
         self._scroll_slot_into_view(new_slot, immediate=True)
@@ -1833,6 +1910,7 @@ class PinDrawerWindow(QWidget):
             self.expand()
             self.auto_retract_timer.start(800)
         self.update()
+        return True
 
     # ==========================================
     # 弹簧物理插值动画 (60fps)
@@ -1918,6 +1996,7 @@ class PinDrawerWindow(QWidget):
             ins_slot = len(self.items)
         ins_slot = max(0, min(len(self.items), int(ins_slot)))
 
+        prev_items = list(self.items)
         for offset, pix in enumerate(valid):
             new_item = DrawerItem(item_id=None, pixmap=pix, zoom_factor=1.0)
             nx, ny = self._slot_pos(ins_slot + offset)
@@ -1927,7 +2006,10 @@ class PinDrawerWindow(QWidget):
             new_item.target_y = ny
             self.items.insert(ins_slot + offset, new_item)
 
-        DrawerStorage.save_items(self.items)
+        if not DrawerStorage.save_items(self.items):
+            self.items = prev_items
+            self._notify_save_error("保存图片到抽屉")
+            return 0
         self.external_drag_pin = None
         self.external_insert_slot = None
         last_inserted_slot = min(max(0, len(self.items) - 1), ins_slot + len(valid) - 1)
@@ -1977,36 +2059,49 @@ class PinDrawerWindow(QWidget):
         event.accept()
 
     def _extract_item_to_pin(self, index, gpos):
-        """从抽屉取出卡片，并在全局光标位置自动生成可拖动/缩放的桌面置顶贴图。"""
+        """从抽屉取出卡片，先确认桌面置顶贴图创建成功，再更新抽屉索引并删除原文件。"""
         if not (0 <= index < len(self.items)):
-            return
-        removed_item = self.items.pop(index)
-        DrawerStorage.remove_item_file(removed_item)
-        DrawerStorage.save_items(self.items)
+            return False
+        target_item = self.items[index]
 
+        new_pin = None
         if self.main_app and hasattr(self.main_app, "create_pinned_window"):
             screen = QApplication.screenAt(gpos) or self._resolve_anchor_screen()
             avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
-            zoom = float(removed_item.zoom_factor) if removed_item.zoom_factor else 1.0
+            zoom = float(target_item.zoom_factor) if target_item.zoom_factor else 1.0
             max_w = avail.width() * 0.85
             max_h = avail.height() * 0.85
             # 与 PinnedWindow 首屏自适应逻辑一致，确保文件夹高清大图也能精准居中于落点而非偏向左上角
-            if zoom == 1.0 and (removed_item.width > max_w or removed_item.height > max_h):
+            if zoom == 1.0 and (target_item.width > max_w or target_item.height > max_h):
                 zoom = max(0.05, round(min(
-                    max_w / max(1, removed_item.width),
-                    max_h / max(1, removed_item.height),
+                    max_w / max(1, target_item.width),
+                    max_h / max(1, target_item.height),
                 ), 3))
-            pw = min(8192, max(20, int(removed_item.width * zoom)))
-            ph = min(8192, max(20, int(removed_item.height * zoom)))
+            pw = min(8192, max(20, int(target_item.width * zoom)))
+            ph = min(8192, max(20, int(target_item.height * zoom)))
             px = max(avail.left(), min(avail.right() + 1 - pw, gpos.x() - pw // 2))
             py = max(avail.top(), min(avail.bottom() + 1 - ph, gpos.y() - ph // 2))
             new_pin = self.main_app.create_pinned_window(
-                removed_item.pixmap,
+                target_item.pixmap,
                 initial_pos=QPoint(px, py),
                 zoom_factor=zoom
             )
             if new_pin:
                 new_pin.raise_()
+
+        if new_pin is None:
+            self.dragging_internal_index = None
+            self.is_internal_dragging = False
+            self.update()
+            QMessageBox.warning(self, "取出贴图失败", "无法创建桌面贴图窗口，已保留抽屉中的原图。")
+            return False
+
+        removed_item = self.items.pop(index)
+        if DrawerStorage.save_items(self.items):
+            DrawerStorage.remove_item_file(removed_item)
+        else:
+            self.items.insert(index, removed_item)
+            self._notify_save_error("更新抽屉索引")
 
         self.hovered_card_index = None
         self.hovered_delete_btn_index = None
@@ -2016,6 +2111,7 @@ class PinDrawerWindow(QWidget):
         self._recalc_slot_targets()
         self.retract()
         self.update()
+        return True
 
     # ==========================================
     # 鼠标交互与事件处理
@@ -2064,9 +2160,13 @@ class PinDrawerWindow(QWidget):
 
         # 1. 点击卡片右上角的删除小圆钮 (✕)
         if self.hovered_delete_btn_index is not None and self.hovered_delete_btn_index < len(self.items):
-            del_item = self.items.pop(self.hovered_delete_btn_index)
-            DrawerStorage.remove_item_file(del_item)
-            DrawerStorage.save_items(self.items)
+            del_idx = self.hovered_delete_btn_index
+            del_item = self.items.pop(del_idx)
+            if DrawerStorage.save_items(self.items):
+                DrawerStorage.remove_item_file(del_item)
+            else:
+                self.items.insert(del_idx, del_item)
+                self._notify_save_error("删除抽屉卡片")
             self.hovered_delete_btn_index = None
             if self._is_expanded:
                 self._sync_expanded_layout(animate_width=False)
@@ -2236,9 +2336,12 @@ class PinDrawerWindow(QWidget):
             )
             target_slot = max(0, min(len(self.items) - 1, target_slot))
 
+            prev_items = list(self.items)
             item = self.items.pop(self.dragging_internal_index)
             self.items.insert(target_slot, item)
-            DrawerStorage.save_items(self.items)
+            if not DrawerStorage.save_items(self.items):
+                self.items = prev_items
+                self._notify_save_error("保存抽屉排序")
 
             self.dragging_internal_index = None
             self.is_internal_dragging = False
@@ -2591,8 +2694,11 @@ class PinDrawerWindow(QWidget):
                 return
             elif chosen == act_del:
                 removed = self.items.pop(target_idx)
-                DrawerStorage.remove_item_file(removed)
-                DrawerStorage.save_items(self.items)
+                if DrawerStorage.save_items(self.items):
+                    DrawerStorage.remove_item_file(removed)
+                else:
+                    self.items.insert(target_idx, removed)
+                    self._notify_save_error("删除抽屉卡片")
                 self._sync_expanded_layout(animate_width=False)
                 self.update()
                 return
@@ -2611,10 +2717,14 @@ class PinDrawerWindow(QWidget):
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No
             )
             if reply == QMessageBox.Yes:
-                for it in self.items:
-                    DrawerStorage.remove_item_file(it)
+                old_items = list(self.items)
                 self.items.clear()
-                DrawerStorage.save_items(self.items)
+                if DrawerStorage.save_items(self.items):
+                    for it in old_items:
+                        DrawerStorage.remove_item_file(it)
+                else:
+                    self.items = old_items
+                    self._notify_save_error("清空抽屉")
                 self._sync_expanded_layout(animate_width=False)
                 self.update()
 

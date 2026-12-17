@@ -15,7 +15,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from updater import _extract_update_zip, _replace_with_retry, _safe_remove, sha256_file
+from updater import (
+    _commit_cleanup,
+    _extract_update_zip,
+    _replace_with_retry,
+    _rollback_update,
+    _safe_remove,
+    detect_package_type,
+    is_valid_sha256,
+    sha256_file,
+    verify_and_launch_target,
+)
 
 APP_NAME = "Capture"
 GITHUB_REPO = "johnwyatt041-commits/Capturer"
@@ -108,9 +118,17 @@ def fetch_latest_release_asset():
 
 
 def download_release_zip(url, dest_zip, expected_sha256="", expected_size=0, progress_cb=None, cancel_flag=None):
-    """流式下载安装包到 dest_zip 并执行大小与 SHA256 校验。"""
+    """流式下载安装包到 dest_zip 并执行强制 SHA256、大小与压缩包类型校验。"""
     if not _is_github_asset_url(url):
         raise RuntimeError("下载地址不是有效的 GitHub 官方地址，已拒绝。")
+    clean_url_path = urllib.parse.urlparse(url).path.lower()
+    if not clean_url_path.endswith(".zip"):
+        raise RuntimeError("在线安装器仅支持目录版 .zip 安装包，当前发布地址格式不匹配。")
+    expected_sha = str(expected_sha256 or "").lower().replace("sha256:", "").strip()
+    if not is_valid_sha256(expected_sha):
+        raise RuntimeError("发布信息缺少有效的 SHA256 校验摘要，为确保安全已停止安装。")
+    if cancel_flag and cancel_flag.is_set():
+        raise RuntimeError("已取消安装。")
     part_path = dest_zip + ".part"
     _safe_remove(part_path)
     req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}-Installer/1.0"})
@@ -142,22 +160,47 @@ def download_release_zip(url, dest_zip, expected_sha256="", expected_size=0, pro
                             msg = f"正在下载 ({downloaded / 1024 / 1024:.1f} MB · {speed:.1f} MB/s)"
                         progress_cb(pct, msg)
 
+        if cancel_flag and cancel_flag.is_set():
+            raise RuntimeError("已取消安装。")
         if expected_size and os.path.getsize(part_path) != expected_size:
             raise RuntimeError("安装包大小校验失败，请重试。")
-        if expected_sha256:
-            if progress_cb:
-                progress_cb(99, "正在校验安装包 SHA256...")
-            actual_sha = sha256_file(part_path)
-            if actual_sha != expected_sha256.lower():
-                raise RuntimeError("安装包 SHA256 校验失败，文件可能已损坏。")
+        if progress_cb:
+            progress_cb(99, "正在校验安装包 SHA256...")
+        actual_sha = sha256_file(part_path)
+        if actual_sha != expected_sha:
+            raise RuntimeError("安装包 SHA256 校验失败，文件可能已损坏。")
+        if cancel_flag and cancel_flag.is_set():
+            raise RuntimeError("已取消安装。")
         os.replace(part_path, dest_zip)
+        detect_package_type(dest_zip)
     except Exception:
         _safe_remove(part_path)
+        _safe_remove(dest_zip)
         raise
 
 
-def install_zip_to_dir(zip_path, install_dir):
-    """将目录版压缩包安全安装到 install_dir，保留现有用户配置与截图数据。"""
+def install_zip_to_dir(
+    zip_path,
+    install_dir,
+    expected_sha256=None,
+    cancel_flag=None,
+    on_commit_start=None,
+    verify_launch=False,
+    verify_seconds=2.5,
+    min_exe_size=1024,
+):
+    """将目录版压缩包安全安装到 install_dir，保留现有用户配置与截图数据；失败自动回滚旧版。"""
+    if expected_sha256 is not None:
+        expected_sha = str(expected_sha256 or "").lower().replace("sha256:", "").strip()
+        if not is_valid_sha256(expected_sha):
+            raise RuntimeError("缺少有效的安装包 SHA256 摘要，已停止安装。")
+        if sha256_file(zip_path) != expected_sha:
+            raise RuntimeError("安装包 SHA256 校验失败，文件可能已损坏。")
+
+    pkg_type = detect_package_type(zip_path, min_exe_size=min_exe_size)
+    if pkg_type != "zip":
+        raise RuntimeError("安装包不是有效的目录版 .zip 压缩包。")
+
     install_dir = os.path.abspath(install_dir)
     os.makedirs(install_dir, exist_ok=True)
     target_exe = os.path.join(install_dir, "Capture.exe")
@@ -170,12 +213,30 @@ def install_zip_to_dir(zip_path, install_dir):
 
     staging_dir = os.path.join(install_dir, "_install_staging")
     backup_dir = os.path.join(install_dir, "_install_backup_old")
-    package_root = _extract_update_zip(zip_path, staging_dir, "Capture.exe")
+    package_root = _extract_update_zip(
+        zip_path, staging_dir, "Capture.exe", cancel_flag=cancel_flag, min_exe_size=min_exe_size
+    )
+
+    # 提交写盘前的最后一次取消检查；进入写盘后不再允许中断，确保目录一致性
+    if cancel_flag and cancel_flag.is_set():
+        _safe_remove(staging_dir)
+        raise RuntimeError("已取消安装。")
+    if on_commit_start:
+        on_commit_start()
 
     _safe_remove(backup_dir)
     os.makedirs(backup_dir, exist_ok=True)
     backed_up = []
     installed = []
+    state = {
+        "kind": "zip",
+        "target": target_exe,
+        "target_dir": install_dir,
+        "staging_dir": staging_dir,
+        "backup_dir": backup_dir,
+        "backed_up": backed_up,
+        "installed": installed,
+    }
     try:
         entries = [e for e in os.listdir(package_root) if e != "__MACOSX"]
         for name in entries:
@@ -190,19 +251,19 @@ def install_zip_to_dir(zip_path, install_dir):
             _replace_with_retry(src, dst, timeout=15.0)
             installed.append(dst)
     except Exception:
-        for dst in installed:
-            _safe_remove(dst)
-        for dst, bak in reversed(backed_up):
-            try:
-                if os.path.lexists(bak) and not os.path.lexists(dst):
-                    _replace_with_retry(bak, dst, timeout=10.0)
-            except OSError:
-                pass
-        _safe_remove(staging_dir)
+        _rollback_update(state)
         raise
 
-    _safe_remove(staging_dir)
-    _safe_remove(backup_dir)
+    if verify_launch:
+        try:
+            verify_and_launch_target(target_exe, verify_seconds=verify_seconds)
+        except Exception as launch_err:
+            rolled = _rollback_update(state)
+            if backed_up and rolled:
+                raise RuntimeError(f"新版本启动验证失败（{launch_err}），已自动回滚到原有可用版本。")
+            raise RuntimeError(f"新版本启动验证失败：{launch_err}")
+
+    _commit_cleanup(state)
     return target_exe
 
 
@@ -262,6 +323,7 @@ class InstallerApp:
 
         self._cancel_flag = threading.Event()
         self._installing = False
+        self._committing = False
         self._installed_exe = None
 
         self.var_dir = tk.StringVar(value=_default_install_dir())
@@ -348,37 +410,66 @@ class InstallerApp:
             return
         self._cancel_flag.clear()
         self._installing = True
+        self._committing = False
         self._set_controls_enabled(False)
+        self.btn_cancel.configure(state="normal", text="取消")
         self.progress.configure(value=0)
         threading.Thread(target=self._worker, args=(install_dir,), daemon=True).start()
+
+    def _enter_commit_phase(self):
+        self._committing = True
+        def _apply_ui():
+            self.btn_cancel.configure(state="disabled")
+            self.progress.configure(value=99)
+            self.var_status.set("正在写入安装文件并校验，请勿关闭窗口...")
+        self.root.after(0, _apply_ui)
 
     def _worker(self, install_dir):
         temp_zip = os.path.join(tempfile.gettempdir(), f"Capture-Setup-{int(time.time())}.zip")
         try:
             self._update_progress(2, "正在获取最新版本信息...")
             version, url, sha256, size = fetch_latest_release_asset()
+            if self._cancel_flag.is_set():
+                raise RuntimeError("已取消安装。")
+            if not is_valid_sha256(sha256):
+                raise RuntimeError("发布信息缺少有效的 SHA256 校验摘要，为确保安全已停止安装。")
             self._update_progress(5, f"发现 v{version}，开始下载...")
             download_release_zip(
                 url, temp_zip, expected_sha256=sha256, expected_size=size,
                 progress_cb=self._update_progress, cancel_flag=self._cancel_flag,
             )
-            self._update_progress(99, f"正在解压安装 Capture v{version}...")
-            target_exe = install_zip_to_dir(temp_zip, install_dir)
+            if self._cancel_flag.is_set():
+                raise RuntimeError("已取消安装。")
+            self._update_progress(99, f"正在解压并校验 Capture v{version}...")
+            want_launch = bool(self.var_launch.get())
+            target_exe = install_zip_to_dir(
+                temp_zip,
+                install_dir,
+                expected_sha256=sha256,
+                cancel_flag=self._cancel_flag,
+                on_commit_start=self._enter_commit_phase,
+                verify_launch=want_launch,
+            )
             try:
                 create_shortcuts(target_exe, desktop=self.var_desktop.get(), start_menu=self.var_start_menu.get())
             except Exception:
                 pass
             _safe_remove(temp_zip)
             self._installed_exe = target_exe
-            self.root.after(0, lambda: self._on_success(version, target_exe))
+            self.root.after(0, lambda: self._on_success(version, target_exe, already_launched=want_launch))
         except Exception as e:
             _safe_remove(temp_zip)
             self.root.after(0, lambda err=str(e): self._on_error(err))
 
-    def _on_success(self, version, target_exe):
+    def _on_success(self, version, target_exe, already_launched=False):
         self._installing = False
+        self._committing = False
+        self.btn_cancel.configure(state="normal")
         self.progress.configure(value=100)
         self.var_status.set(f"Capture v{version} 安装完成！")
+        if already_launched:
+            self.root.destroy()
+            return
         if self.var_launch.get() and os.path.isfile(target_exe):
             flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             subprocess.Popen([target_exe], cwd=os.path.dirname(target_exe), close_fds=True, creationflags=flags)
@@ -390,15 +481,21 @@ class InstallerApp:
 
     def _on_error(self, err):
         self._installing = False
+        self._committing = False
         self._set_controls_enabled(True)
+        self.btn_cancel.configure(state="normal", text="取消")
         self.progress.configure(value=0)
-        self.var_status.set("安装未完成")
+        self.var_status.set("已取消安装" if "取消" in err else "安装未完成")
         if "取消" not in err:
             messagebox.showerror("安装失败", err)
 
     def _on_close(self):
         if self._installing:
+            if self._committing:
+                self.var_status.set("正在写入安装文件，请等待当前步骤完成...")
+                return
             self._cancel_flag.set()
+            self.btn_cancel.configure(state="disabled")
             self.var_status.set("正在取消...")
             return
         self.root.destroy()

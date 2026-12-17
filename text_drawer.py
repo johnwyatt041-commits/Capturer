@@ -189,18 +189,41 @@ def _write_item_to_clipboard(item, plain_only=False):
     return bool(cb.text() == expected_plain)
 
 
-def _extract_text_payload_from_mime(mime):
-    """从剪贴板或拖放 QMimeData 中提取 (plain_text, html_str, is_rich, has_images, title)。"""
-    if mime is None:
-        return None
+_SUPPORTED_TEXT_FILE_EXTS = (".txt", ".md", ".log", ".json", ".csv", ".html", ".htm")
 
-    # 1. 支持拖入 .txt / .md / .html 本地文件
-    if mime.hasUrls() and not mime.hasText() and not mime.hasHtml():
+
+def _has_acceptable_text_mime(mime):
+    """轻量判断拖入 MIME 是否可能包含支持的文本文件、纯文本或富文本（悬停阶段不读大文件）。"""
+    if mime is None:
+        return False
+    if mime.hasUrls():
         for url in mime.urls():
             if url.isLocalFile():
                 lp = url.toLocalFile()
                 ext = os.path.splitext(lp)[1].lower()
-                if ext in (".txt", ".md", ".log", ".json", ".csv", ".html", ".htm") and os.path.isfile(lp):
+                if ext in _SUPPORTED_TEXT_FILE_EXTS and os.path.isfile(lp):
+                    return True
+    if mime.hasHtml() and bool((mime.html() or "").strip()):
+        return True
+    if mime.hasText() and bool((mime.text() or "").strip()):
+        return True
+    return False
+
+
+def _extract_text_payload_from_mime(mime):
+    """从剪贴板或拖放 QMimeData 中提取 (plain_text, html_str, is_rich, has_images, title)。
+    优先识别本地文本文件拖入（.txt/.md/.html 等读取文件正文，而不是存文件路径/URI）。
+    """
+    if mime is None:
+        return None
+
+    # 1. 优先处理拖入的本地文本/Markdown/HTML 文件（即使来源同时写入了 hasText() 路径也优先读正文）
+    if mime.hasUrls():
+        for url in mime.urls():
+            if url.isLocalFile():
+                lp = url.toLocalFile()
+                ext = os.path.splitext(lp)[1].lower()
+                if ext in _SUPPORTED_TEXT_FILE_EXTS and os.path.isfile(lp):
                     try:
                         if os.path.getsize(lp) > 2 * 1024 * 1024:
                             continue
@@ -360,19 +383,39 @@ class TextDrawerStorage:
             logging.error("加载文本抽屉持久化数据失败: %s", e, exc_info=True)
         return items
 
+    last_error = ""
+
+    @staticmethod
+    def _atomic_write_text(dst_path, content):
+        parent = os.path.dirname(os.path.abspath(dst_path))
+        os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{dst_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, dst_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+
     @staticmethod
     def save_items(items):
-        TextDrawerStorage.ensure_dir()
+        TextDrawerStorage.last_error = ""
         try:
+            TextDrawerStorage.ensure_dir()
             records = []
             for item in items:
                 txt_fp = TextDrawerStorage._txt_path(item.id)
                 html_fp = TextDrawerStorage._html_path(item.id)
-                with open(txt_fp, "w", encoding="utf-8") as tf:
-                    tf.write(item.plain_text or "")
+                TextDrawerStorage._atomic_write_text(txt_fp, item.plain_text or "")
                 if item.is_rich and item.html:
-                    with open(html_fp, "w", encoding="utf-8") as hf:
-                        hf.write(item.html)
+                    TextDrawerStorage._atomic_write_text(html_fp, item.html)
                 elif os.path.exists(html_fp):
                     try:
                         os.remove(html_fp)
@@ -389,12 +432,15 @@ class TextDrawerStorage:
                     "timestamp": item.timestamp,
                 })
 
-            tmp = TEXT_INDEX_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(records, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, TEXT_INDEX_FILE)
+            TextDrawerStorage._atomic_write_text(
+                TEXT_INDEX_FILE,
+                json.dumps(records, ensure_ascii=False, indent=2),
+            )
+            return True
         except Exception as e:
+            TextDrawerStorage.last_error = str(e)
             logging.error("保存文本抽屉持久化数据失败: %s", e, exc_info=True)
+            return False
 
     @staticmethod
     def remove_item_files(item):
@@ -1897,9 +1943,13 @@ class TextDrawerWindow(QWidget):
         item.current_y = ny
         item.target_x = nx
         item.target_y = ny
+        prev_items = list(self.items)
         self.items.insert(ins, item)
         self._normalize_pin_order()
-        TextDrawerStorage.save_items(self.items)
+        if not TextDrawerStorage.save_items(self.items):
+            self.items = prev_items
+            self._notify_save_error("保存文本条目")
+            return None
 
         final_idx = self.items.index(item)
         if not self._is_expanded:
@@ -1966,6 +2016,16 @@ class TextDrawerWindow(QWidget):
             if dlg.exec_() == QDialog.Accepted:
                 res = dlg.get_result()
                 if target_item is not None:
+                    old_state = (
+                        target_item.title,
+                        target_item.plain_text,
+                        target_item.html,
+                        target_item.is_rich,
+                        target_item.has_images,
+                        target_item.pinned,
+                        target_item.timestamp,
+                    )
+                    prev_items = list(self.items)
                     target_item.title = res["title"]
                     target_item.plain_text = res["plain_text"]
                     target_item.html = res["html"]
@@ -1975,8 +2035,21 @@ class TextDrawerWindow(QWidget):
                     target_item.timestamp = time.time()
                     target_item.invalidate_cache()
                     self._normalize_pin_order()
-                    TextDrawerStorage.save_items(self.items)
-                    self._sync_expanded_layout(animate_width=False, focus_slot=self.items.index(target_item))
+                    if not TextDrawerStorage.save_items(self.items):
+                        (
+                            target_item.title,
+                            target_item.plain_text,
+                            target_item.html,
+                            target_item.is_rich,
+                            target_item.has_images,
+                            target_item.pinned,
+                            target_item.timestamp,
+                        ) = old_state
+                        target_item.invalidate_cache()
+                        self.items = prev_items
+                        self._notify_save_error("保存文本编辑")
+                    else:
+                        self._sync_expanded_layout(animate_width=False, focus_slot=self.items.index(target_item))
                 else:
                     self.add_text_entry(
                         plain_text=res["plain_text"],
@@ -1992,12 +2065,19 @@ class TextDrawerWindow(QWidget):
             self._sync_clipboard_paste_hotkey()
             self.update()
 
+    def _notify_save_error(self, action_desc):
+        err = TextDrawerStorage.last_error or "目录不可写或磁盘空间不足"
+        QMessageBox.warning(self, "文本抽屉保存失败", f"{action_desc}失败，原内容已保留：\n{err}")
+
     def _delete_item_at(self, idx):
         if idx is None or not (0 <= idx < len(self.items)):
             return
         removed = self.items.pop(idx)
-        TextDrawerStorage.remove_item_files(removed)
-        TextDrawerStorage.save_items(self.items)
+        if TextDrawerStorage.save_items(self.items):
+            TextDrawerStorage.remove_item_files(removed)
+        else:
+            self.items.insert(idx, removed)
+            self._notify_save_error("删除文本条目")
         self.hovered_delete_btn_index = None
         self.hovered_edit_btn_index = None
         self.hovered_card_index = None
@@ -2012,10 +2092,15 @@ class TextDrawerWindow(QWidget):
     def _toggle_pin_at(self, idx):
         if idx is None or not (0 <= idx < len(self.items)):
             return
+        prev_items = list(self.items)
         it = self.items[idx]
         it.pinned = not it.pinned
         self._normalize_pin_order()
-        TextDrawerStorage.save_items(self.items)
+        if not TextDrawerStorage.save_items(self.items):
+            it.pinned = not it.pinned
+            self.items = prev_items
+            self._notify_save_error("更新置顶状态")
+            return
         self._sync_expanded_layout(animate_width=False, focus_slot=self.items.index(it))
 
     # ==========================================
@@ -2167,17 +2252,17 @@ class TextDrawerWindow(QWidget):
             event.ignore()
             return
         mime = event.mimeData()
-        if mime is not None and (mime.hasText() or mime.hasHtml() or mime.hasUrls()):
-            payload = _extract_text_payload_from_mime(mime)
-            if payload is not None:
-                self._is_external_dragging_over = True
-                self.auto_retract_timer.stop()
-                if not self._is_expanded:
-                    self.expand()
-                self._external_insert_slot = self._calc_slot_from_pos(event.pos().x(), event.pos().y(), for_insert=True)
-                self._sync_expanded_layout(animate_width=True, focus_slot=self._external_insert_slot)
-                event.acceptProposedAction()
-                return
+        if _has_acceptable_text_mime(mime):
+            self._is_external_dragging_over = True
+            self.auto_retract_timer.stop()
+            if not self._is_expanded:
+                self.expand()
+            self._external_insert_slot = self._calc_slot_from_pos(event.pos().x(), event.pos().y(), for_insert=True)
+            self._sync_expanded_layout(animate_width=True, focus_slot=self._external_insert_slot)
+            # 入柜以复制为默认，绝不以 MoveAction 移动/删除来源文本或文件
+            event.setDropAction(Qt.CopyAction)
+            event.accept()
+            return
         event.ignore()
 
     def dragMoveEvent(self, event):
@@ -2189,7 +2274,8 @@ class TextDrawerWindow(QWidget):
         if slot != self._external_insert_slot:
             self._external_insert_slot = slot
             self._sync_expanded_layout(animate_width=True, focus_slot=slot)
-        event.acceptProposedAction()
+        event.setDropAction(Qt.CopyAction)
+        event.accept()
 
     def dragLeaveEvent(self, event):
         self._is_external_dragging_over = False
@@ -2206,7 +2292,7 @@ class TextDrawerWindow(QWidget):
         payload = _extract_text_payload_from_mime(event.mimeData())
         if payload is not None:
             plain, html_s, is_rich, has_img, title = payload
-            self.add_text_entry(
+            added = self.add_text_entry(
                 plain_text=plain,
                 html=html_s,
                 title=title,
@@ -2215,8 +2301,10 @@ class TextDrawerWindow(QWidget):
                 insert_slot=ins_slot,
                 keep_open_ms=650,
             )
-            event.acceptProposedAction()
-            return
+            if added is not None:
+                event.setDropAction(Qt.CopyAction)
+                event.accept()
+                return
         if self._is_expanded:
             self._sync_expanded_layout(animate_width=False)
         event.ignore()
@@ -2511,9 +2599,12 @@ class TextDrawerWindow(QWidget):
                 else:
                     target_slot = max(pinned_count, min(len(self.items) - 1, target_slot))
 
+                prev_items = list(self.items)
                 moved = self.items.pop(idx)
                 self.items.insert(target_slot, moved)
-                TextDrawerStorage.save_items(self.items)
+                if not TextDrawerStorage.save_items(self.items):
+                    self.items = prev_items
+                    self._notify_save_error("保存文本排序")
                 self.dragging_internal_index = None
                 self.is_internal_dragging = False
                 self._recalc_slot_targets()
@@ -2630,14 +2721,16 @@ class TextDrawerWindow(QWidget):
         elif chosen == act_paste:
             self.paste_from_clipboard()
         elif act_clear_unpinned is not None and chosen == act_clear_unpinned:
-            kept = []
-            for it in self.items:
-                if it.pinned:
-                    kept.append(it)
-                else:
-                    TextDrawerStorage.remove_item_files(it)
+            old_items = list(self.items)
+            kept = [it for it in old_items if it.pinned]
+            removed_list = [it for it in old_items if not it.pinned]
             self.items = kept
-            TextDrawerStorage.save_items(self.items)
+            if TextDrawerStorage.save_items(self.items):
+                for it in removed_list:
+                    TextDrawerStorage.remove_item_files(it)
+            else:
+                self.items = old_items
+                self._notify_save_error("清理未置顶文本")
             self._sync_expanded_layout(animate_width=False)
         elif act_clear_all is not None and chosen == act_clear_all:
             reply = QMessageBox.question(
@@ -2646,10 +2739,14 @@ class TextDrawerWindow(QWidget):
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             )
             if reply == QMessageBox.Yes:
-                for it in self.items:
-                    TextDrawerStorage.remove_item_files(it)
+                old_items = list(self.items)
                 self.items.clear()
-                TextDrawerStorage.save_items(self.items)
+                if TextDrawerStorage.save_items(self.items):
+                    for it in old_items:
+                        TextDrawerStorage.remove_item_files(it)
+                else:
+                    self.items = old_items
+                    self._notify_save_error("清空文本抽屉")
                 self._sync_expanded_layout(animate_width=False)
 
     # ==========================================
