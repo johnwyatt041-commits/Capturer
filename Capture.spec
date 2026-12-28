@@ -36,6 +36,17 @@ hiddenimports = [
 datas += collect_data_files('rapidocr_onnxruntime')
 hiddenimports += collect_submodules('rapidocr_onnxruntime')
 
+# zxing-cpp 通过 delvewheel 加载同级 zxing_cpp.libs 下的 DLL；若仅放 binaries 可能被 PyInstaller 去重进 numpy.libs 导致冻结版导入失败
+try:
+    import zxingcpp as _zx_mod
+    _zx_libs = os.path.abspath(os.path.join(os.path.dirname(_zx_mod.__file__), os.pardir, 'zxing_cpp.libs'))
+    if os.path.isdir(_zx_libs):
+        for _fn in os.listdir(_zx_libs):
+            if _fn.lower().endswith('.dll'):
+                datas.append((os.path.join(_zx_libs, _fn), 'zxing_cpp.libs'))
+except Exception:
+    pass
+
 a = Analysis(
     ['capture.py'],
     pathex=['.'],

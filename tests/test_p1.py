@@ -123,6 +123,61 @@ class TestP1Item6OcrSelectionAndLanguages(unittest.TestCase):
         self.assertTrue(row2.has_exact_char_rects)
         self.assertEqual(capture.ocr_doc_row_caret_stops(row2), [0, 1, 2])
 
+    def test_fuzzy_punct_alignment_and_ink_valley_fallback_unlock_subline_selection(self):
+        # 含全角标点与混合数字的真实渲染行：即使 Tesseract 未命中，也能通过像素墨水谷底对齐选中行内子串而非只能全选
+        from PIL import Image, ImageDraw, ImageFont
+        txt = "订单号：SF1234567890（已发货）"
+        font_path = r"C:\Windows\Fonts\msyh.ttc"
+        if os.path.exists(font_path):
+            pil_img = Image.new("RGB", (560, 48), (255, 255, 255))
+            draw = ImageDraw.Draw(pil_img)
+            draw.text((12, 10), txt, fill=(25, 25, 25), font=ImageFont.truetype(font_path, 18))
+            arr = np.array(pil_img, dtype=np.uint8)
+        else:
+            txt = "ORD:SF1234567890(OK)"
+            arr = np.full((48, 560, 3), 255, dtype=np.uint8)
+            cv2.putText(arr, txt, (12, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (25, 25, 25), 2, cv2.LINE_AA)
+        gray = arr.mean(axis=2)
+        ys, xs = np.where(gray < 245)
+        rect = QRect(int(xs.min()), int(ys.min()), int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1))
+
+        # 1) 真实像素回退（模拟 Tesseract 未命中或未安装）
+        row = capture.OcrRow(
+            txt, rect, capture._estimate_char_rects(rect, txt),
+            word_spans=[(0, len(txt), rect)], exact_chars=False,
+        )
+        with mock.patch.object(capture.pytesseract, "image_to_boxes", return_value=""):
+            ok = capture.refine_ocr_row_char_rects(row, arr)
+        self.assertTrue(ok)
+        self.assertTrue(row.has_exact_char_rects)
+        doc = capture.OcrDoc([row], QSize(560, 48))
+        idx0 = txt.index("SF1234567890")
+        idx1 = idx0 + len("SF1234567890") - 1
+        c0 = capture.ocr_doc_caret_at(doc, row.char_rects[idx0].left() + 1, rect.center().y())
+        c1 = capture.ocr_doc_caret_at(doc, row.char_rects[idx1].right(), rect.center().y())
+        got = capture.ocr_doc_selected_text(doc, capture.ocr_doc_select_between_carets(doc, c0, c1))
+        self.assertEqual(got, "SF1234567890")
+
+        # 2) 全角/半角标点差异（： vs :，（） vs ()）应通过 SequenceMatcher 锚点对齐
+        row_t = capture.OcrRow(
+            "A：B（C）", QRect(10, 10, 120, 24),
+            capture._estimate_char_rects(QRect(10, 10, 120, 24), "A：B（C）"),
+            word_spans=[(0, 6, QRect(10, 10, 120, 24))], exact_chars=False,
+        )
+        blank = np.full((50, 160, 3), 255, dtype=np.uint8)
+        fake_half = "\n".join([
+            "A 16 16 32 40 0",
+            ": 34 16 44 40 0",
+            "B 46 16 62 40 0",
+            "( 64 16 74 40 0",
+            "C 76 16 92 40 0",
+            ") 94 16 104 40 0",
+        ]) + "\n"
+        with mock.patch.object(capture.pytesseract, "image_to_boxes", return_value=fake_half):
+            ok_t = capture.refine_ocr_row_char_rects(row_t, blank, lang_str="eng")
+        self.assertTrue(ok_t)
+        self.assertEqual(capture.ocr_doc_row_caret_stops(row_t), [0, 1, 2, 3, 4, 5, 6])
+
     def test_vietnamese_support_and_manual_thai_vietnamese_no_low_conf_gate(self):
         codes = [c for c, _ in capture.SUPPORTED_LANGUAGES]
         self.assertIn("vi", codes)

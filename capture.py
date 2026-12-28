@@ -29,6 +29,7 @@ for _dll_name in ['vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msv
             pass
 import re
 import json
+import difflib
 import hashlib
 import threading
 import unicodedata
@@ -213,7 +214,7 @@ from frosted_ui import FrostedBarWidget, FrostedTrayMenu, create_frosted_pixmap
 # ==========================================
 # 应用版本与在线更新
 # ==========================================
-APP_VERSION = "1.6.2"
+APP_VERSION = "1.6.3"
 GITHUB_REPO = "johnwyatt041-commits/Capturer"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -4402,16 +4403,26 @@ def detect_codes_in_image(img_source):
     # 1. 首选 zxing-cpp（支持 QR / MicroQR / DataMatrix / PDF417 / Aztec / Code128 / Code39 / EAN / UPC / ITF 等全制式，含反色与旋转）
     zxing_mod = None
     try:
+        if getattr(sys, "frozen", False) and hasattr(os, "add_dll_directory"):
+            _meipass = getattr(sys, "_MEIPASS", "") or os.path.join(os.path.dirname(sys.executable), "_internal")
+            for _ld in ("zxing_cpp.libs", "numpy.libs"):
+                _cand = os.path.join(_meipass, _ld)
+                if os.path.isdir(_cand):
+                    try:
+                        os.add_dll_directory(_cand)
+                    except Exception:
+                        pass
         import zxingcpp as _zxingcpp
         zxing_mod = _zxingcpp
-    except Exception:
+    except Exception as _zx_err:
+        logging.warning("zxingcpp 加载失败，将回退 OpenCV 解码: %s", _zx_err)
         zxing_mod = None
 
-    def _scan_zxing(mat):
+    def _scan_zxing(mat, **kwargs):
         if zxing_mod is None or mat is None or mat.size == 0:
             return
         try:
-            hits = zxing_mod.read_barcodes(mat, try_rotate=True, try_downscale=True, try_invert=True)
+            hits = zxing_mod.read_barcodes(mat, try_rotate=True, try_downscale=True, try_invert=True, **kwargs)
             for h in hits or ():
                 txt = getattr(h, "text", "") or ""
                 if not txt.strip():
@@ -4422,6 +4433,45 @@ def detect_codes_in_image(img_source):
                 _add(label, txt)
         except Exception as e:
             logging.debug("zxingcpp 扫码异常: %s", e)
+
+    def _scan_barcode_rois(gray_img):
+        """基于水平/垂直强梯度定位截图中的局部条形码候选区域并 2× 放大扫描（解决大图中小条码漏检）。"""
+        if zxing_mod is None or gray_img is None or gray_img.size == 0:
+            return
+        gh, gw = gray_img.shape[:2]
+        try:
+            gx = cv2.Sobel(gray_img, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(gray_img, cv2.CV_32F, 0, 1, ksize=3)
+            ax, ay = cv2.absdiff(gx, 0), cv2.absdiff(gy, 0)
+            for grad_raw, ksize in (
+                (cv2.subtract(ax, ay), (25, 7)),   # 水平条形码
+                (cv2.subtract(ay, ax), (7, 25)),   # 垂直旋转条形码
+            ):
+                if results:
+                    return
+                grad = cv2.convertScaleAbs(grad_raw)
+                blurred = cv2.blur(grad, (5, 5))
+                _, th = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                closed = cv2.morphologyEx(th, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, ksize))
+                cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                for cnt in sorted(cnts, key=cv2.contourArea, reverse=True)[:6]:
+                    x, y, cw, ch = cv2.boundingRect(cnt)
+                    if max(cw, ch) < 28 or min(cw, ch) < 10:
+                        continue
+                    pad_x, pad_y = max(24, cw // 8), max(20, ch // 4)
+                    x0, y0 = max(0, x - pad_x), max(0, y - pad_y)
+                    x1, y1 = min(gw, x + cw + pad_x), min(gh, y + ch + pad_y)
+                    roi = gray_img[y0:y1, x0:x1]
+                    if roi.size == 0:
+                        continue
+                    _scan_zxing(roi)
+                    if not results:
+                        roi_up = cv2.resize(roi, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+                        _scan_zxing(roi_up)
+                    if results:
+                        return
+        except Exception as e:
+            logging.debug("条码 ROI 定位异常: %s", e)
 
     if zxing_mod is not None:
         _scan_zxing(padded_rgb)
@@ -4434,6 +4484,9 @@ def detect_codes_in_image(img_source):
             # 高对比 Otsu 二值化（处理彩色低对比度、浅灰/渐变底码）
             _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
             _scan_zxing(otsu)
+        if not results:
+            # 局部梯度 ROI 裁切 + 2× 放大（解决大截图中嵌入的小尺寸/抗锯齿一维条形码）
+            _scan_barcode_rois(gray)
         if not results:
             # 轻度形态学桥接（修复圆点/细线/抗锯齿断裂的二维码与一维条码）
             eroded = cv2.erode(gray, np.ones((2, 2), np.uint8))
@@ -5144,13 +5197,137 @@ def _resolve_ocr_tesseract_lang(settings=None):
     return AUTO_OCR_LANGS, False
 
 
+_OCR_ALIGN_PUNCT_MAP = str.maketrans({
+    "：": ":", "，": ",", "。": ".", "；": ";", "！": "!", "？": "?",
+    "（": "(", "）": ")", "【": "[", "】": "]", "「": '"', "」": '"',
+    "“": '"', "”": '"', "‘": "'", "’": "'", "—": "-", "–": "-",
+    "−": "-", "￥": "¥", "、": ",", "·": ".",
+})
+
+
+def _norm_ocr_align_cluster(frag):
+    s = unicodedata.normalize("NFKC", str(frag or "")).translate(_OCR_ALIGN_PUNCT_MAP).lower().strip()
+    return s
+
+
+def _snap_boundaries_to_ink_valleys(col_ink, x_start, x_end, weights):
+    """在 [x_start, x_end] 像素区间内，按视觉宽度权重 + 真实墨水谷底对齐字素簇边界。
+    返回 (boundaries, valley_ratio)。boundaries 长度为 len(weights) + 1。"""
+    m = len(weights)
+    span = max(1, int(x_end) - int(x_start))
+    if m <= 1:
+        return [int(x_start), int(x_end)], 1.0
+    total_w = sum(weights) or float(m)
+    # 理想累积比例切点
+    exp_xs = [float(x_start)]
+    acc = 0.0
+    for w in weights:
+        acc += w
+        exp_xs.append(float(x_start) + span * (acc / total_w))
+
+    mean_fg = float(np.mean(col_ink[col_ink > 0.05])) if np.any(col_ink > 0.05) else 0.0
+    valley_thr = max(0.12, mean_fg * 0.45)
+
+    bounds = [int(x_start)]
+    valley_hits = 0
+    for k in range(1, m):
+        prev_b = bounds[-1]
+        exp_x = exp_xs[k]
+        left_w = max(2.0, exp_xs[k] - exp_xs[k - 1])
+        right_w = max(2.0, exp_xs[k + 1] - exp_xs[k])
+        radius = max(2, int(round(min(left_w, right_w) * 0.45)))
+        lo = max(prev_b + 1, int(math.floor(exp_x)) - radius)
+        hi = min(int(x_end) - (m - k), int(math.ceil(exp_x)) + radius)
+        if lo > hi:
+            best_x = max(prev_b + 1, min(int(x_end) - 1, int(round(exp_x))))
+        else:
+            best_x = int(round(exp_x))
+            best_score = 1e9
+            for cx in range(lo, hi + 1):
+                ink = float(col_ink[cx]) if 0 <= cx < len(col_ink) else 1.0
+                dist_pen = abs(cx - exp_x) / max(1.0, float(radius)) * 0.12
+                score = ink + dist_pen
+                if score < best_score:
+                    best_score = score
+                    best_x = cx
+        bounds.append(best_x)
+        if 0 <= best_x < len(col_ink):
+            c_ink = float(col_ink[best_x])
+            l_ink = float(col_ink[max(0, best_x - 1)])
+            r_ink = float(col_ink[min(len(col_ink) - 1, best_x + 1)])
+            if c_ink <= valley_thr or (c_ink <= l_ink and c_ink <= r_ink and c_ink < mean_fg * 0.65):
+                valley_hits += 1
+    bounds.append(int(x_end))
+    return bounds, float(valley_hits) / float(max(1, m - 1))
+
+
+def _refine_row_by_ink_projection(row, arr):
+    """基于行内真实像素前景投影谷底切分字素簇（仅在图像确有真实文字笔画且谷底对齐通过门限时启用）。"""
+    if row is None or not row.text or arr is None or arr.size == 0:
+        return False
+    clusters = _split_grapheme_clusters(row.text)
+    if len(clusters) <= 1:
+        return False
+    img_h, img_w = arr.shape[:2]
+    rx0 = max(0, row.rect.left())
+    ry0 = max(0, row.rect.top())
+    rx1 = min(img_w, row.rect.right() + 1)
+    ry1 = min(img_h, row.rect.bottom() + 1)
+    if rx1 - rx0 < max(8, len(clusters) * 2) or ry1 - ry0 < 5:
+        return False
+
+    crop = arr[ry0:ry1, rx0:rx1]
+    bg_rgb = _border_ring_median(crop)
+    bg_vec = np.array(bg_rgb, dtype=np.int16).reshape(1, 1, 3)
+    diff = np.max(np.abs(crop.astype(np.int16) - bg_vec), axis=2)
+    p98 = float(np.percentile(diff, 98))
+    if p98 < 28.0:
+        # 空白或极低对比无真实文字墨水，绝不伪造逐字框
+        return False
+
+    fg_thr = max(22.0, float(np.percentile(diff, 95)) * 0.32)
+    fg = (diff >= fg_thr)
+    col_ink = fg.mean(axis=0)
+    active_cols = np.where(col_ink > 0.04)[0]
+    if len(active_cols) < max(4, len(clusters)):
+        return False
+
+    ink_x0 = int(active_cols[0])
+    ink_x1 = int(active_cols[-1]) + 1
+    if ink_x1 - ink_x0 < len(clusters) * 2:
+        return False
+
+    weights = [max(0.3, sum(_char_visual_weight(row.text[k]) for k in range(s, e))) for s, e in clusters]
+    bounds, valley_ratio = _snap_boundaries_to_ink_valleys(col_ink, ink_x0, ink_x1, weights)
+    if valley_ratio < 0.50:
+        return False
+
+    new_rects = [QRect(row.rect) for _ in range(len(row.text))]
+    for idx, (s, e) in enumerate(clusters):
+        bx0 = rx0 + bounds[idx]
+        bx1 = rx0 + bounds[idx + 1]
+        cr = QRect(bx0, row.rect.top(), max(1, bx1 - bx0), row.rect.height())
+        for k in range(s, e):
+            new_rects[k] = QRect(cr)
+
+    row.char_rects = new_rects
+    row.has_exact_char_rects = True
+    return True
+
+
 def refine_ocr_row_char_rects(row, source_image, lang_str=None):
-    """按需对单行裁剪局部运行 Tesseract image_to_boxes 获取真实字符框，仅在文本对齐时采用。"""
+    """按需对单行裁剪获取真实逐字坐标：
+    1. 优先运行局部 Tesseract image_to_boxes，并做全角/标点规范化 + SequenceMatcher 锚点对齐（容忍个别标点/字符差异）；
+    2. Tesseract 不可用或对齐失败时，在图像确有真实文字墨水前提下回退至像素垂直投影谷底切分；
+    3. 空白/无真实墨水且文本不对齐时保持词级吸附，绝不伪造逐字框。
+    """
     if row is None or not row.text or row.has_exact_char_rects or row._tess_char_checked:
         return bool(getattr(row, "has_exact_char_rects", False))
     row._tess_char_checked = True
     if source_image is None:
         return False
+
+    arr = None
     try:
         if isinstance(source_image, QImage):
             if source_image.isNull():
@@ -5158,92 +5335,146 @@ def refine_ocr_row_char_rects(row, source_image, lang_str=None):
             arr = _qimage_to_rgb_array(source_image)
         else:
             arr = source_image
-        if arr is None or arr.size == 0:
-            return False
+    except Exception:
+        arr = None
+    if arr is None or arr.size == 0:
+        return False
+
+    row_clusters = _split_grapheme_clusters(row.text)
+    non_space_clusters = [
+        (s, e, _norm_ocr_align_cluster(row.text[s:e]))
+        for s, e in row_clusters
+        if not row.text[s:e].isspace()
+    ]
+    if not non_space_clusters:
+        return False
+
+    # 1. 尝试局部 Tesseract 真实字符框 + 锚点序列对齐
+    try:
         img_h, img_w = arr.shape[:2]
         pad_px = max(4, int(round(row.rect.height() * 0.25)))
         cx0 = max(0, row.rect.left() - pad_px)
         cy0 = max(0, row.rect.top() - pad_px)
         cx1 = min(img_w, row.rect.right() + 1 + pad_px)
         cy1 = min(img_h, row.rect.bottom() + 1 + pad_px)
-        if cx1 - cx0 < 6 or cy1 - cy0 < 6:
-            return False
-        crop = arr[cy0:cy1, cx0:cx1]
-        canvas, scale, pad = _prepare_gray_for_tesseract(crop)
-        req_lang = lang_str
-        if not req_lang:
-            req_lang, _ = _resolve_ocr_tesseract_lang()
-        boxes_str = pytesseract.image_to_boxes(canvas, lang=req_lang, config="--psm 7")
-        if not boxes_str:
-            return False
+        if cx1 - cx0 >= 6 and cy1 - cy0 >= 6:
+            crop = arr[cy0:cy1, cx0:cx1]
+            canvas, scale, pad = _prepare_gray_for_tesseract(crop)
+            req_lang = lang_str
+            if not req_lang:
+                req_lang, _ = _resolve_ocr_tesseract_lang()
+            boxes_str = pytesseract.image_to_boxes(canvas, lang=req_lang, config="--psm 7")
+            if boxes_str:
+                canvas_h = canvas.shape[0]
+                parsed = []
+                for line in boxes_str.splitlines():
+                    parts = line.strip().split()
+                    if len(parts) < 5:
+                        continue
+                    ch = parts[0]
+                    try:
+                        bx1, by1, bx2, by2 = int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
+                    except ValueError:
+                        continue
+                    ox0 = cx0 + (bx1 - pad) / scale
+                    ox1 = cx0 + (bx2 - pad) / scale
+                    oy0 = cy0 + ((canvas_h - by2) - pad) / scale
+                    oy1 = cy0 + ((canvas_h - by1) - pad) / scale
+                    r = QRect(
+                        int(round(ox0)), int(round(oy0)),
+                        max(1, int(round(ox1 - ox0))), max(1, int(round(oy1 - oy0))),
+                    )
+                    parsed.append((ch, r))
 
-        canvas_h = canvas.shape[0]
-        parsed = []
-        for line in boxes_str.splitlines():
-            parts = line.strip().split()
-            if len(parts) < 5:
-                continue
-            ch = parts[0]
-            try:
-                bx1, by1, bx2, by2 = int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
-            except ValueError:
-                continue
-            # Tesseract 坐标原点在左下角，转换回原图左上角坐标
-            ox0 = cx0 + (bx1 - pad) / scale
-            ox1 = cx0 + (bx2 - pad) / scale
-            oy0 = cy0 + ((canvas_h - by2) - pad) / scale
-            oy1 = cy0 + ((canvas_h - by1) - pad) / scale
-            r = QRect(
-                int(round(ox0)), int(round(oy0)),
-                max(1, int(round(ox1 - ox0))), max(1, int(round(oy1 - oy0))),
-            )
-            parsed.append((ch, r))
+                if parsed:
+                    tess_clusters = []
+                    raw_t = "".join(ch for ch, _ in parsed)
+                    for ts, te in _split_grapheme_clusters(raw_t):
+                        frag = raw_t[ts:te]
+                        if frag.isspace():
+                            continue
+                        u_rect = QRect(parsed[ts][1])
+                        for k in range(ts + 1, te):
+                            u_rect = u_rect.united(parsed[k][1])
+                        tess_clusters.append((_norm_ocr_align_cluster(frag), u_rect))
 
-        if not parsed:
-            return False
+                    if tess_clusters:
+                        norm_row = [c[2] for c in non_space_clusters]
+                        norm_tess = [c[0] for c in tess_clusters]
+                        n_r = len(norm_row)
+                        sm = difflib.SequenceMatcher(None, norm_row, norm_tess, autojunk=False)
+                        opcodes = sm.get_opcodes()
+                        exact_matches = 0
+                        one_to_one_replaces = 0
+                        aligned_map = {}  # non_space idx -> QRect
+                        for tag, i1, i2, j1, j2 in opcodes:
+                            if tag == "equal":
+                                exact_matches += (i2 - i1)
+                                for off in range(i2 - i1):
+                                    aligned_map[i1 + off] = tess_clusters[j1 + off][1]
+                            elif tag == "replace" and (i2 - i1) == (j2 - j1) and (i2 - i1) <= 2:
+                                one_to_one_replaces += (i2 - i1)
+                                for off in range(i2 - i1):
+                                    aligned_map[i1 + off] = tess_clusters[j1 + off][1]
 
-        # 严格校验字符序列对齐（忽略空白差异并做 NFC 规范化比对，对齐才采用真实字符框）
-        row_clusters = _split_grapheme_clusters(row.text)
-        non_space_clusters = [(s, e, unicodedata.normalize("NFC", row.text[s:e])) for s, e in row_clusters if not row.text[s:e].isspace()]
-        tess_text_joined = "".join(ch for ch, _ in parsed if not ch.isspace())
-        tess_clusters = []
-        raw_t = "".join(ch for ch, _ in parsed)
-        for ts, te in _split_grapheme_clusters(raw_t):
-            frag = raw_t[ts:te]
-            if frag.isspace():
-                continue
-            u_rect = QRect(parsed[ts][1])
-            for k in range(ts + 1, te):
-                u_rect = u_rect.united(parsed[k][1])
-            tess_clusters.append((unicodedata.normalize("NFC", frag), u_rect))
+                        if n_r <= 2:
+                            accept_tess = (exact_matches == n_r and len(norm_tess) == n_r)
+                        else:
+                            accept_tess = (exact_matches >= 2 and (exact_matches + one_to_one_replaces) / float(n_r) >= 0.50)
 
-        if len(tess_clusters) != len(non_space_clusters):
-            return False
-        norm_row = "".join(c[2].lower() for c in non_space_clusters)
-        norm_tess = "".join(c[0].lower() for c in tess_clusters)
-        if norm_row != norm_tess:
-            return False
+                        if accept_tess:
+                            new_rects = [QRect(row.rect) for _ in range(len(row.text))]
+                            # 先填所有锚定字符的真实像素框
+                            ns_rects = [None] * n_r
+                            for ni, tr in aligned_map.items():
+                                ns_rects[ni] = QRect(tr.left(), row.rect.top(), max(1, tr.width()), row.rect.height())
+                            # 未锚定的局部片段严格夹在左右锚点像素边界内按视觉权重细分
+                            ni = 0
+                            while ni < n_r:
+                                if ns_rects[ni] is not None:
+                                    ni += 1
+                                    continue
+                                g_start = ni
+                                while ni < n_r and ns_rects[ni] is None:
+                                    ni += 1
+                                g_end = ni
+                                left_x = ns_rects[g_start - 1].right() + 1 if g_start > 0 else row.rect.left()
+                                right_x = ns_rects[g_end].left() if g_end < n_r else row.rect.right() + 1
+                                if right_x <= left_x:
+                                    right_x = left_x + max(1, (g_end - g_start) * 4)
+                                seg_w = [
+                                    max(0.3, sum(_char_visual_weight(row.text[k]) for k in range(non_space_clusters[idx][0], non_space_clusters[idx][1])))
+                                    for idx in range(g_start, g_end)
+                                ]
+                                tot_w = sum(seg_w) or float(len(seg_w))
+                                cur_x = float(left_x)
+                                span_x = float(max(1, right_x - left_x))
+                                for off, w in enumerate(seg_w):
+                                    x0 = int(round(cur_x))
+                                    x1 = right_x if off == len(seg_w) - 1 else int(round(cur_x + span_x * (w / tot_w)))
+                                    ns_rects[g_start + off] = QRect(x0, row.rect.top(), max(1, x1 - x0), row.rect.height())
+                                    cur_x += span_x * (w / tot_w)
 
-        new_rects = [QRect(r) for r in row.char_rects] if len(row.char_rects) == len(row.text) else _estimate_char_rects(row.rect, row.text)
-        for (s, e, _), (_, tr) in zip(non_space_clusters, tess_clusters):
-            aligned_r = QRect(tr.left(), row.rect.top(), max(1, tr.width()), row.rect.height())
-            for k in range(s, e):
-                new_rects[k] = QRect(aligned_r)
-        # 空白字符用左右相邻真实字符框间隙填充
-        for s, e in row_clusters:
-            if row.text[s:e].isspace():
-                left_x = new_rects[s - 1].right() + 1 if s > 0 else row.rect.left()
-                right_x = new_rects[e].left() if e < len(row.text) else row.rect.right() + 1
-                sp_r = QRect(left_x, row.rect.top(), max(2, right_x - left_x), row.rect.height())
-                for k in range(s, e):
-                    new_rects[k] = QRect(sp_r)
+                            for (s, e, _), nr in zip(non_space_clusters, ns_rects):
+                                for k in range(s, e):
+                                    new_rects[k] = QRect(nr)
+                            # 空白字符用左右相邻真实字符框间隙填充
+                            for s, e in row_clusters:
+                                if row.text[s:e].isspace():
+                                    left_x = new_rects[s - 1].right() + 1 if s > 0 else row.rect.left()
+                                    right_x = new_rects[e].left() if e < len(row.text) else row.rect.right() + 1
+                                    sp_r = QRect(left_x, row.rect.top(), max(2, right_x - left_x), row.rect.height())
+                                    for k in range(s, e):
+                                        new_rects[k] = QRect(sp_r)
 
-        row.char_rects = new_rects
-        row.has_exact_char_rects = True
-        return True
+                            row.char_rects = new_rects
+                            row.has_exact_char_rects = True
+                            return True
     except Exception as e:
         logging.debug("局部 Tesseract 字符框细化未启用或失败: %s", e)
-        return False
+
+    # 2. Tesseract 未命中或不可用时，基于真实前景像素墨水谷底切分（空白图自动拒绝）
+    return _refine_row_by_ink_projection(row, arr)
 
 
 def ocr_doc_row_caret_stops(row):
@@ -5295,7 +5526,9 @@ def _ocr_row_unit_rect(row, start_ci, end_ci):
 
 
 def ocr_doc_char_at(doc, lx, ly, source_image=None):
-    """在图像坐标系中定位光标所在字符/字素簇起始索引 (row_idx, char_idx)。"""
+    """在图像坐标系中定位光标所在字符/字素簇起始索引 (row_idx, char_idx)。
+    悬停命中不阻塞调用 Tesseract 子进程，仅在真正按下/拖动选词（ocr_doc_caret_at）时按需细化。
+    """
     if doc is None or doc.is_empty():
         return None
     pt = QPoint(int(round(lx)), int(round(ly)))
@@ -5304,8 +5537,6 @@ def ocr_doc_char_at(doc, lx, ly, source_image=None):
             continue
         if lx < row.rect.left() - 3 or lx > row.rect.right() + 3:
             continue
-        if source_image is not None and not row.has_exact_char_rects and not row._tess_char_checked:
-            refine_ocr_row_char_rects(row, source_image)
         stops = ocr_doc_row_caret_stops(row)
         for u_idx in range(len(stops) - 1):
             s, e = stops[u_idx], stops[u_idx + 1]
@@ -25080,7 +25311,26 @@ def check_local_ocr_dependencies():
             "detail": "",
         },
         "updater_exe": {"available": False, "path": find_updater_executable() or ""},
+        "zxingcpp": {"available": False, "detail": ""},
     }
+    try:
+        if getattr(sys, "frozen", False) and hasattr(os, "add_dll_directory"):
+            _meipass = getattr(sys, "_MEIPASS", "") or os.path.join(os.path.dirname(sys.executable), "_internal")
+            for _ld in ("zxing_cpp.libs", "numpy.libs"):
+                _cand = os.path.join(_meipass, _ld)
+                if os.path.isdir(_cand):
+                    try:
+                        os.add_dll_directory(_cand)
+                    except Exception:
+                        pass
+        import zxingcpp as _zx
+        _bc = _zx.create_barcode("CHECK128", _zx.BarcodeFormat.Code128)
+        _arr = np.array(_zx.write_barcode_to_image(_bc, scale=2))
+        _hits = detect_codes_in_image(_arr)
+        report["zxingcpp"]["available"] = any(h.get("text") == "CHECK128" for h in _hits)
+        report["zxingcpp"]["detail"] = "zxing-cpp 条码引擎正常" if report["zxingcpp"]["available"] else "zxing-cpp 加载但自检失败"
+    except Exception as _zxe:
+        report["zxingcpp"]["detail"] = f"zxing-cpp 不可用: {_zxe}"
     try:
         import importlib.util
         if importlib.util.find_spec("rapidocr_onnxruntime") is not None:

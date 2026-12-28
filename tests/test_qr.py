@@ -64,6 +64,29 @@ class TestQrAndBarcode(unittest.TestCase):
                 f"Failed {expected_label}: {res}",
             )
 
+    def test_detect_small_1d_barcode_embedded_in_large_screenshot(self):
+        bc = zxingcpp.create_barcode("SF1234567890123", zxingcpp.BarcodeFormat.Code128)
+        base = np.array(zxingcpp.write_barcode_to_image(bc, scale=2))
+        base = cv2.resize(base, (base.shape[1], 50), interpolation=cv2.INTER_NEAREST)
+        base_rgb = cv2.cvtColor(base, cv2.COLOR_GRAY2RGB)
+        small_bc = cv2.resize(base_rgb, None, fx=0.7, fy=0.7, interpolation=cv2.INTER_LINEAR)
+        h, w = small_bc.shape[:2]
+
+        # Horizontal embedded barcode in 1200x800 screenshot
+        big = np.full((800, 1200, 3), 250, dtype=np.uint8)
+        big[300:300 + h, 450:450 + w] = small_bc
+        cv2.rectangle(big, (40, 40), (350, 700), (220, 220, 220), -1)
+        res_h = capture.detect_codes_in_image(big)
+        self.assertTrue(any(r["text"] == "SF1234567890123" for r in res_h), res_h)
+
+        # Vertical 90-degree rotated embedded barcode in 1200x800 screenshot
+        rot_bc = cv2.rotate(small_bc, cv2.ROTATE_90_CLOCKWISE)
+        rh, rw = rot_bc.shape[:2]
+        big_v = np.full((800, 1200, 3), 250, dtype=np.uint8)
+        big_v[200:200 + rh, 600:600 + rw] = rot_bc
+        res_v = capture.detect_codes_in_image(big_v)
+        self.assertTrue(any(r["text"] == "SF1234567890123" for r in res_v), res_v)
+
     def test_generate_qr_validation_and_dialog_ui(self):
         with self.assertRaises(ValueError):
             capture.generate_qr_pixmap("   ")
