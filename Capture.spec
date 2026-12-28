@@ -25,6 +25,8 @@ hiddenimports = [
     'numpy',
     'keyboard',
     'pytesseract',
+    'zxingcpp',
+    'qrcode',
     'pin_drawer',
     'text_drawer',
     'frosted_ui',

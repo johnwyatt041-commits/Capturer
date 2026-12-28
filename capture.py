@@ -116,7 +116,7 @@ def get_rapid_ocr_engine():
 
 from PyQt5.QtWidgets import (QApplication, QWidget, QPushButton, QHBoxLayout, QVBoxLayout,
                              QFileDialog, QLabel, QMessageBox, QDialog, QScrollArea,
-                             QColorDialog, QFontDialog, QTextEdit, QMenu, QComboBox, QSpinBox,
+                             QColorDialog, QFontDialog, QTextEdit, QPlainTextEdit, QMenu, QComboBox, QSpinBox,
                              QSystemTrayIcon, QAction, QFrame, QSlider, QProgressBar, QToolTip,
                              QGraphicsDropShadowEffect, QGroupBox, QGridLayout, QLineEdit, QCheckBox,
                              QStackedWidget, QSizePolicy, QAbstractButton, QButtonGroup, QShortcut,
@@ -213,7 +213,7 @@ from frosted_ui import FrostedBarWidget, FrostedTrayMenu, create_frosted_pixmap
 # ==========================================
 # 应用版本与在线更新
 # ==========================================
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.6.2"
 GITHUB_REPO = "johnwyatt041-commits/Capturer"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -3701,6 +3701,11 @@ class OcrResultDialog(QDialog):
         self.btn_drawer_source.setCursor(Qt.PointingHandCursor)
         self.btn_drawer_source.setToolTip("将识别原文存入右侧文本抽屉")
         self.btn_drawer_source.clicked.connect(self.send_source_to_text_drawer)
+        self.btn_qr_source = QPushButton("生成二维码")
+        self.btn_qr_source.setObjectName("codexGhostBtn")
+        self.btn_qr_source.setCursor(Qt.PointingHandCursor)
+        self.btn_qr_source.setToolTip("将选中文字（未选则为全部原文）生成二维码")
+        self.btn_qr_source.clicked.connect(self.generate_qr_from_source)
         self.btn_copy_table = QPushButton("复制为表格 (Excel)")
         self.btn_copy_table.setObjectName("codexGhostBtn")
         self.btn_copy_table.setCursor(Qt.PointingHandCursor)
@@ -3710,6 +3715,7 @@ class OcrResultDialog(QDialog):
         left_header.addWidget(left_hint)
         left_header.addStretch()
         left_header.addWidget(self.btn_copy_table)
+        left_header.addWidget(self.btn_qr_source)
         left_header.addWidget(self.btn_drawer_source)
         left_header.addWidget(self.btn_copy_source)
         left_layout.addWidget(left_header_w)
@@ -3744,8 +3750,14 @@ class OcrResultDialog(QDialog):
         self.btn_drawer_target.setCursor(Qt.PointingHandCursor)
         self.btn_drawer_target.setToolTip("将译文存入右侧文本抽屉")
         self.btn_drawer_target.clicked.connect(self.send_target_to_text_drawer)
+        self.btn_qr_target = QPushButton("生成二维码")
+        self.btn_qr_target.setObjectName("codexGhostBtn")
+        self.btn_qr_target.setCursor(Qt.PointingHandCursor)
+        self.btn_qr_target.setToolTip("将选中译文（未选则为全部译文）生成二维码")
+        self.btn_qr_target.clicked.connect(self.generate_qr_from_target)
         right_header.addWidget(right_title)
         right_header.addStretch()
+        right_header.addWidget(self.btn_qr_target)
         right_header.addWidget(self.btn_drawer_target)
         right_header.addWidget(self.btn_copy_target)
         right_layout.addWidget(right_header_w)
@@ -4093,6 +4105,24 @@ class OcrResultDialog(QDialog):
             self.btn_drawer_target.setText("已存入")
             QTimer.singleShot(1500, lambda: self.btn_drawer_target.setText("存抽屉"))
 
+    def _selected_or_all_text(self, text_edit):
+        sel = text_edit.textCursor().selectedText().replace("\u2029", "\n").strip()
+        return sel if sel else text_edit.toPlainText().strip()
+
+    def generate_qr_from_source(self):
+        txt = self._selected_or_all_text(self.source_edit)
+        if not txt:
+            QMessageBox.information(self, "生成二维码", "原文区域为空，请先输入或选中文字。")
+            return
+        open_text_qr_dialog(txt, parent=self)
+
+    def generate_qr_from_target(self):
+        txt = self._selected_or_all_text(self.target_edit)
+        if not txt:
+            QMessageBox.information(self, "生成二维码", "译文区域为空，请先翻译或选中文字。")
+            return
+        open_text_qr_dialog(txt, parent=self)
+
     def copy_source(self):
         src = self.source_edit.toPlainText().strip()
         if src:
@@ -4309,8 +4339,29 @@ def _qimage_to_rgb_array(image: QImage):
     return np.array(raw[:, :width * 3].reshape((height, width, 3)), dtype=np.uint8, copy=True)
 
 
+_ZXING_FORMAT_LABELS = {
+    "QRCode": "QR 码",
+    "MicroQRCode": "Micro QR",
+    "RMQRCode": "rMQR 码",
+    "DataMatrix": "DataMatrix",
+    "PDF417": "PDF417",
+    "Aztec": "Aztec",
+    "EAN13": "EAN-13",
+    "EAN8": "EAN-8",
+    "UPCA": "UPC-A",
+    "UPCE": "UPC-E",
+    "Code128": "Code 128",
+    "Code39": "Code 39",
+    "Code93": "Code 93",
+    "Codabar": "Codabar",
+    "ITF": "ITF",
+    "DataBar": "DataBar",
+    "DataBarExpanded": "DataBar",
+}
+
+
 def detect_codes_in_image(img_source):
-    """识别图像中的二维码与一维条形码（基于 OpenCV QRCodeDetector / BarcodeDetector）。"""
+    """识别图像中的二维码与一维/二维条形码（优先 zxing-cpp，OpenCV 多预处理回退）。"""
     arr_rgb = None
     if isinstance(img_source, QPixmap):
         if img_source.isNull():
@@ -4319,12 +4370,13 @@ def detect_codes_in_image(img_source):
     elif isinstance(img_source, QImage):
         arr_rgb = _qimage_to_rgb_array(img_source)
     elif isinstance(img_source, np.ndarray):
-        if img_source.ndim == 3 and img_source.shape[2] >= 3:
+        if img_source.ndim == 2:
+            arr_rgb = cv2.cvtColor(np.ascontiguousarray(img_source), cv2.COLOR_GRAY2RGB)
+        elif img_source.ndim == 3 and img_source.shape[2] >= 3:
             arr_rgb = np.ascontiguousarray(img_source[:, :, :3])
     if arr_rgb is None or arr_rgb.size == 0:
         return []
 
-    bgr = cv2.cvtColor(arr_rgb, cv2.COLOR_RGB2BGR)
     results = []
     seen = set()
 
@@ -4343,56 +4395,360 @@ def detect_codes_in_image(img_source):
             "is_url": low.startswith(("http://", "https://")),
         })
 
-    def _scan_bgr(mat):
-        # 1. QR 码检测 (标准 + Aruco 补充低质量小码)
-        try:
-            qd = cv2.QRCodeDetector()
-            ok, infos, _pts, _ = qd.detectAndDecodeMulti(mat)
-            if ok and infos:
-                for txt in infos:
-                    if txt:
-                        _add("QR 码", txt)
-            else:
-                txt, _p, _ = qd.detectAndDecode(mat)
-                if txt:
-                    _add("QR 码", txt)
-        except Exception as e:
-            logging.debug("QRCodeDetector 扫码异常: %s", e)
+    # 增加白色安静区留白，解决紧贴边缘裁剪导致的无法定位问题
+    padded_rgb = cv2.copyMakeBorder(arr_rgb, 24, 24, 24, 24, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+    gray = cv2.cvtColor(padded_rgb, cv2.COLOR_RGB2GRAY)
 
-        if not results and hasattr(cv2, "QRCodeDetectorAruco"):
+    # 1. 首选 zxing-cpp（支持 QR / MicroQR / DataMatrix / PDF417 / Aztec / Code128 / Code39 / EAN / UPC / ITF 等全制式，含反色与旋转）
+    zxing_mod = None
+    try:
+        import zxingcpp as _zxingcpp
+        zxing_mod = _zxingcpp
+    except Exception:
+        zxing_mod = None
+
+    def _scan_zxing(mat):
+        if zxing_mod is None or mat is None or mat.size == 0:
+            return
+        try:
+            hits = zxing_mod.read_barcodes(mat, try_rotate=True, try_downscale=True, try_invert=True)
+            for h in hits or ():
+                txt = getattr(h, "text", "") or ""
+                if not txt.strip():
+                    continue
+                fmt_obj = getattr(h, "format", None)
+                fmt_name = getattr(fmt_obj, "name", None) or str(fmt_obj or "")
+                label = _ZXING_FORMAT_LABELS.get(fmt_name, fmt_name or "条码")
+                _add(label, txt)
+        except Exception as e:
+            logging.debug("zxingcpp 扫码异常: %s", e)
+
+    if zxing_mod is not None:
+        _scan_zxing(padded_rgb)
+        if not results:
+            _scan_zxing(gray)
+        if not results and min(arr_rgb.shape[0], arr_rgb.shape[1]) < 600:
+            up_gray = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            _scan_zxing(up_gray)
+        if not results:
+            # 高对比 Otsu 二值化（处理彩色低对比度、浅灰/渐变底码）
+            _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            _scan_zxing(otsu)
+        if not results:
+            # 轻度形态学桥接（修复圆点/细线/抗锯齿断裂的二维码与一维条码）
+            eroded = cv2.erode(gray, np.ones((2, 2), np.uint8))
+            _scan_zxing(eroded)
+            if not results:
+                eroded3 = cv2.erode(gray, np.ones((3, 3), np.uint8))
+                _scan_zxing(eroded3)
+        if not results:
+            # 自适应阈值（处理屏幕拍照/局部阴影/不均匀光照）
             try:
-                qa = cv2.QRCodeDetectorAruco()
-                ok, infos, _pts, _ = qa.detectAndDecodeMulti(mat)
+                adap = cv2.adaptiveThreshold(
+                    gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 7
+                )
+                _scan_zxing(adap)
+            except Exception:
+                pass
+
+    # 2. OpenCV 回退（修复 detectAndDecodeMulti 返回空串元组时跳过单码解码的 bug，并补充反色扫描）
+    if not results:
+        bgr = cv2.cvtColor(padded_rgb, cv2.COLOR_RGB2BGR)
+
+        def _scan_opencv(mat):
+            found_qr = False
+            try:
+                qd = cv2.QRCodeDetector()
+                ok, infos, _pts, _ = qd.detectAndDecodeMulti(mat)
                 if ok and infos:
                     for txt in infos:
-                        if txt:
+                        if str(txt or "").strip():
                             _add("QR 码", txt)
-            except Exception:
-                pass
+                            found_qr = True
+                if not found_qr:
+                    txt, _p, _ = qd.detectAndDecode(mat)
+                    if str(txt or "").strip():
+                        _add("QR 码", txt)
+                        found_qr = True
+            except Exception as e:
+                logging.debug("QRCodeDetector 扫码异常: %s", e)
 
-        # 2. 一维条形码检测 (EAN-13, EAN-8, UPC-A, Code-128 等)
-        if hasattr(cv2, "barcode") and hasattr(cv2.barcode, "BarcodeDetector"):
-            try:
-                bd = cv2.barcode.BarcodeDetector()
-                ok, infos, types, _pts = bd.detectAndDecodeWithType(mat)
-                if ok and infos:
-                    for idx_b, txt in enumerate(infos):
-                        if txt:
-                            tname = str(types[idx_b]).strip() if types and idx_b < len(types) else ""
-                            _add(tname or "条形码", txt)
-            except Exception:
-                pass
+            if not found_qr and hasattr(cv2, "QRCodeDetectorAruco"):
+                try:
+                    qa = cv2.QRCodeDetectorAruco()
+                    ok, infos, _pts, _ = qa.detectAndDecodeMulti(mat)
+                    if ok and infos:
+                        for txt in infos:
+                            if str(txt or "").strip():
+                                _add("QR 码", txt)
+                                found_qr = True
+                    if not found_qr:
+                        txt, _p, _ = qa.detectAndDecode(mat)
+                        if str(txt or "").strip():
+                            _add("QR 码", txt)
+                except Exception:
+                    pass
 
-    # 为紧贴边缘裁剪的二维码/条码增加安静区白边，大幅提高识别率
-    padded = cv2.copyMakeBorder(bgr, 24, 24, 24, 24, cv2.BORDER_CONSTANT, value=(255, 255, 255))
-    _scan_bgr(padded)
+            if hasattr(cv2, "barcode") and hasattr(cv2.barcode, "BarcodeDetector"):
+                try:
+                    bd = cv2.barcode.BarcodeDetector()
+                    ok, infos, types, _pts = bd.detectAndDecodeWithType(mat)
+                    if ok and infos:
+                        for idx_b, txt in enumerate(infos):
+                            if str(txt or "").strip():
+                                tname = str(types[idx_b]).strip() if types and idx_b < len(types) else ""
+                                _add(tname or "条形码", txt)
+                except Exception:
+                    pass
 
-    # 小尺寸条码放大重试一次
-    if not results and min(bgr.shape[0], bgr.shape[1]) < 280:
-        up = cv2.resize(padded, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-        _scan_bgr(up)
+        _scan_opencv(bgr)
+        if not results:
+            _scan_opencv(255 - bgr)
+        if not results and min(arr_rgb.shape[0], arr_rgb.shape[1]) < 360:
+            up = cv2.resize(bgr, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            _scan_opencv(up)
 
     return results
+
+
+QR_MAX_UTF8_BYTES = 2953
+
+
+def generate_qr_pixmap(text, target_size=280, border=3):
+    """将文字编码为高清锐利二维码 QPixmap（使用 qrcode 库，整数倍放大无模糊）。"""
+    content = str(text or "").strip()
+    if not content:
+        raise ValueError("请输入或选中要生成二维码的文字。")
+    raw_len = len(content.encode("utf-8"))
+    if raw_len > QR_MAX_UTF8_BYTES:
+        raise ValueError(f"文字长度为 {raw_len} 字节，超过二维码容量上限（{QR_MAX_UTF8_BYTES} 字节）。")
+    try:
+        import qrcode as _qrcode
+    except Exception as e:
+        raise RuntimeError(f"缺少二维码生成依赖 qrcode：{e}")
+
+    ec = _qrcode.constants.ERROR_CORRECT_M if raw_len <= 2331 else _qrcode.constants.ERROR_CORRECT_L
+    qr = _qrcode.QRCode(version=None, error_correction=ec, box_size=1, border=max(2, int(border)))
+    qr.add_data(content)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()
+    n = len(matrix)
+    scale = max(2, int(round(max(120, int(target_size)) / max(1, n))))
+    arr = np.full((n, n), 255, dtype=np.uint8)
+    for r, row in enumerate(matrix):
+        for c, val in enumerate(row):
+            if val:
+                arr[r, c] = 0
+    big = np.repeat(np.repeat(arr, scale, axis=0), scale, axis=1)
+    h, w = big.shape
+    qimg = QImage(big.data, w, h, w, QImage.Format_Grayscale8).copy()
+    return QPixmap.fromImage(qimg)
+
+
+class QrCodeDialog(QDialog):
+    """WinUI 3 / Fluent 2 风格文字转二维码弹窗：实时预览、复制、贴图与保存 PNG。"""
+    def __init__(self, initial_text="", parent=None, main_app_ref=None):
+        super().__init__(parent)
+        self.main_app_ref = main_app_ref
+        self._qr_pixmap = None
+        self.setWindowTitle("文字生成二维码 - Capture")
+        self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
+        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
+        self.resize(400, 520)
+        self.setMinimumSize(360, 470)
+        self.setStyleSheet(f"""
+            QDialog {{
+                background: #F3F3F3;
+                color: #1B1B1B;
+                font-family: {CODEX_FONT_FAMILY};
+            }}
+            QFrame#qrCard {{
+                background: #FFFFFF;
+                border: 1px solid #E5E5E5;
+                border-radius: 8px;
+            }}
+            QPlainTextEdit#qrInput {{
+                background: #FFFFFF;
+                color: #1B1B1B;
+                border: 1px solid #E5E5E5;
+                border-bottom: 1px solid #8A8A8A;
+                border-radius: 4px;
+                padding: 6px 8px;
+                font-size: 12.5px;
+            }}
+            QPlainTextEdit#qrInput:focus {{
+                border: 1px solid #E5E5E5;
+                border-bottom: 2px solid #005FB8;
+            }}
+            QLabel#qrMeta {{
+                color: #5C5C5C;
+                font-size: 11.5px;
+                background: transparent;
+            }}
+            QPushButton#qrPrimary {{
+                background: #005FB8;
+                color: #FFFFFF;
+                border: 1px solid #005FB8;
+                border-bottom: 1px solid #003E73;
+                border-radius: 4px;
+                padding: 0 14px;
+                height: 32px;
+                font-size: 12.5px;
+                font-weight: 600;
+            }}
+            QPushButton#qrPrimary:hover {{ background: #196FBF; border-color: #196FBF; }}
+            QPushButton#qrPrimary:pressed {{ background: #004E96; }}
+            QPushButton#qrPrimary:disabled {{ background: #C5C5C5; border-color: #C5C5C5; color: #FFFFFF; }}
+            QPushButton#qrSecondary {{
+                background: #FFFFFF;
+                color: #1B1B1B;
+                border: 1px solid #E5E5E5;
+                border-bottom: 1px solid #C5C5C5;
+                border-radius: 4px;
+                padding: 0 12px;
+                height: 32px;
+                font-size: 12.5px;
+            }}
+            QPushButton#qrSecondary:hover {{ background: #F6F6F6; }}
+            QPushButton#qrSecondary:pressed {{ background: #EFEFEF; }}
+            QPushButton#qrSecondary:disabled {{ color: #A0A0A0; background: #F9F9F9; }}
+        """)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        card = QFrame()
+        card.setObjectName("qrCard")
+        card_lay = QVBoxLayout(card)
+        card_lay.setContentsMargins(16, 16, 16, 12)
+        card_lay.setSpacing(8)
+
+        self.qr_label = QLabel()
+        self.qr_label.setAlignment(Qt.AlignCenter)
+        self.qr_label.setFixedHeight(268)
+        self.qr_label.setWordWrap(True)
+        self.qr_label.setStyleSheet("QLabel { background: transparent; color: #5C5C5C; font-size: 12.5px; }")
+        card_lay.addWidget(self.qr_label)
+
+        self.meta_label = QLabel("")
+        self.meta_label.setObjectName("qrMeta")
+        self.meta_label.setAlignment(Qt.AlignCenter)
+        card_lay.addWidget(self.meta_label)
+        lay.addWidget(card)
+
+        self.text_edit = QPlainTextEdit()
+        self.text_edit.setObjectName("qrInput")
+        self.text_edit.setPlaceholderText("输入或粘贴文字，实时生成二维码...")
+        self.text_edit.setFixedHeight(96)
+        self.text_edit.setPlainText(str(initial_text or "").strip())
+        self.text_edit.textChanged.connect(self._refresh_qr)
+        lay.addWidget(self.text_edit)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_copy = QPushButton("复制二维码")
+        self.btn_copy.setObjectName("qrPrimary")
+        self.btn_copy.setCursor(Qt.PointingHandCursor)
+        self.btn_copy.clicked.connect(self._copy_qr)
+
+        self.btn_pin = QPushButton("贴到屏幕")
+        self.btn_pin.setObjectName("qrSecondary")
+        self.btn_pin.setCursor(Qt.PointingHandCursor)
+        self.btn_pin.clicked.connect(self._pin_qr)
+
+        self.btn_save = QPushButton("保存 PNG")
+        self.btn_save.setObjectName("qrSecondary")
+        self.btn_save.setCursor(Qt.PointingHandCursor)
+        self.btn_save.clicked.connect(self._save_qr)
+
+        btn_close = QPushButton("关闭")
+        btn_close.setObjectName("qrSecondary")
+        btn_close.setCursor(Qt.PointingHandCursor)
+        btn_close.clicked.connect(self.close)
+
+        btn_row.addWidget(self.btn_copy, 1)
+        btn_row.addWidget(self.btn_pin)
+        btn_row.addWidget(self.btn_save)
+        btn_row.addWidget(btn_close)
+        lay.addLayout(btn_row)
+
+        self._refresh_qr()
+
+    def _refresh_qr(self):
+        txt = self.text_edit.toPlainText().strip()
+        byte_len = len(txt.encode("utf-8"))
+        if not txt:
+            self._qr_pixmap = None
+            self.qr_label.setPixmap(QPixmap())
+            self.qr_label.setText("输入文字即可生成二维码")
+            self.meta_label.setText("0 字节")
+            self._set_actions_enabled(False)
+            return
+        try:
+            pm = generate_qr_pixmap(txt, target_size=360, border=3)
+            self._qr_pixmap = pm
+            preview = pm.scaled(260, 260, Qt.KeepAspectRatio, Qt.FastTransformation)
+            self.qr_label.setText("")
+            self.qr_label.setPixmap(preview)
+            self.meta_label.setText(f"{len(txt)} 字符 · {byte_len} 字节 · {pm.width()}×{pm.height()} px")
+            self._set_actions_enabled(True)
+        except Exception as e:
+            self._qr_pixmap = None
+            self.qr_label.setPixmap(QPixmap())
+            self.qr_label.setText(str(e))
+            self.meta_label.setText(f"{byte_len} / {QR_MAX_UTF8_BYTES} 字节")
+            self._set_actions_enabled(False)
+
+    def _set_actions_enabled(self, enabled):
+        self.btn_copy.setEnabled(bool(enabled))
+        self.btn_pin.setEnabled(bool(enabled))
+        self.btn_save.setEnabled(bool(enabled))
+
+    def _copy_qr(self):
+        if self._qr_pixmap and not self._qr_pixmap.isNull():
+            QApplication.clipboard().setPixmap(self._qr_pixmap)
+            self.btn_copy.setText("已复制")
+            QTimer.singleShot(1400, lambda: self.btn_copy.setText("复制二维码"))
+
+    def _resolve_main_app(self):
+        if self.main_app_ref is not None and hasattr(self.main_app_ref, "create_pinned_window"):
+            return self.main_app_ref
+        for w in QApplication.topLevelWidgets():
+            if hasattr(w, "create_pinned_window"):
+                return w
+        return None
+
+    def _pin_qr(self):
+        if not self._qr_pixmap or self._qr_pixmap.isNull():
+            return
+        main_app = self._resolve_main_app()
+        if main_app is not None:
+            main_app.create_pinned_window(self._qr_pixmap)
+            self.close()
+        else:
+            self._copy_qr()
+
+    def _save_qr(self):
+        if not self._qr_pixmap or self._qr_pixmap.isNull():
+            return
+        default_dir = load_settings().get("default_save_dir") or os.path.join(os.path.expanduser("~"), "Pictures")
+        default_path = os.path.join(default_dir, f"QRCode_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+        fn, _ = QFileDialog.getSaveFileName(self, "保存二维码", default_path, "PNG 图片 (*.png)")
+        if fn:
+            if not self._qr_pixmap.save(fn, "PNG"):
+                QMessageBox.warning(self, "保存失败", "未能保存二维码图片，请检查目录权限。")
+
+
+_ACTIVE_QR_DIALOGS = []
+
+
+def open_text_qr_dialog(text, parent=None, main_app_ref=None):
+    """打开文字转二维码窗口（非模态），统一供划词、OCR 结果窗与文本抽屉调用。"""
+    dlg = QrCodeDialog(initial_text=text, parent=parent, main_app_ref=main_app_ref)
+    _ACTIVE_QR_DIALOGS.append(dlg)
+    dlg.finished.connect(lambda _r, _d=dlg: _ACTIVE_QR_DIALOGS.remove(_d) if _d in _ACTIVE_QR_DIALOGS else None)
+    return exec_dialog_nonmodal(dlg)
 
 
 def extract_table_tsv(doc=None, fallback_text=""):
@@ -5966,14 +6322,14 @@ class OcrWorker(_ManagedQThread):
             if self.is_cancelled():
                 return
 
-            # 2.5 快扫模式下未检出文字时补扫二维码/条形码，避免纯码截图毫无反应
-            if self.fast and not rapid_lines and not self.detected_codes:
+            # 2.5 快扫模式下同步补扫二维码/条形码（带文字说明的码图也能检出）
+            if self.fast and not self.detected_codes:
                 try:
                     self.detected_codes = detect_codes_in_image(arr)
                     if self.detected_codes and not self.is_cancelled():
                         self.codes_ready.emit(self.detected_codes)
                 except Exception as ex_fc:
-                    logging.warning("快扫 QR/Barcode 兜底识别异常: %s", ex_fc)
+                    logging.warning("快扫 QR/Barcode 识别异常: %s", ex_fc)
 
             # 3. 按需运行 Tesseract（显式选择泰/越/东南亚语言时不依赖低置信度触发）
             _tot, mean_conf, _chars, low_ratio = _ocr_quality_stats(rapid_lines)
@@ -6065,6 +6421,7 @@ def exec_text_selection_menu(parent, global_pos, text, on_copy, on_copy_table, o
     act_copy = menu.addAction("📋 复制选中文字 (Ctrl+C)")
     act_copy_exit = menu.addAction("✅ 复制并退出") if on_copy_exit else None
     act_save_drawer = menu.addAction("📝 存入文本抽屉")
+    act_gen_qr = menu.addAction("🔲 生成二维码")
     act_table = menu.addAction("📊 复制为表格 (Excel)")
     act_translate = menu.addAction("🌐 翻译选中文字")
     url_match = re.search(r'https?://[^\s<>"\')\]}]+', text)
@@ -6089,6 +6446,8 @@ def exec_text_selection_menu(parent, global_pos, text, on_copy, on_copy_table, o
                 _td.add_text_entry(plain_text=text, keep_open_ms=900)
                 QToolTip.showText(global_pos, "📝 已存入右侧文本抽屉", None, QRect(), 1800)
                 break
+    elif chosen == act_gen_qr:
+        open_text_qr_dialog(text, parent=None)
     elif chosen == act_table:
         on_copy_table()
     elif chosen == act_translate:
@@ -13994,6 +14353,7 @@ class EditorToolOptionsBar(_ToolOptionsPanelsMixin, QWidget):
     eraser_undo_clicked = pyqtSignal()
     eraser_clear_clicked = pyqtSignal()
     ocr_full_clicked = pyqtSignal()
+    ocr_qr_clicked = pyqtSignal()
     ocr_translate_clicked = pyqtSignal()
 
     def __init__(self, parent=None):
@@ -14281,6 +14641,16 @@ class EditorToolOptionsBar(_ToolOptionsPanelsMixin, QWidget):
 
         l.addWidget(self._make_opt_hint("在画布上拖选区域识别，或直接处理整图"))
         l.addStretch(1)
+
+        self.btn_ocr_qr = QPushButton("识别二维码/条码", panel)
+        self.btn_ocr_qr.setObjectName("codexSecondaryBtn")
+        self.btn_ocr_qr.setFocusPolicy(Qt.NoFocus)
+        self.btn_ocr_qr.setAutoDefault(False)
+        self.btn_ocr_qr.setDefault(False)
+        self.btn_ocr_qr.setFixedHeight(24)
+        self.btn_ocr_qr.setCursor(Qt.PointingHandCursor)
+        self.btn_ocr_qr.clicked.connect(self.ocr_qr_clicked.emit)
+        l.addWidget(self.btn_ocr_qr)
 
         self.btn_ocr_full = QPushButton("识别当前整图", panel)
         self.btn_ocr_full.setObjectName("codexSecondaryBtn")
@@ -14590,6 +14960,7 @@ class ImageEditorDialog(QDialog):
         self.sub_bar.eraser_undo_clicked.connect(self.undo_edit)
         self.sub_bar.eraser_clear_clicked.connect(self.clear_all_edits)
         self.sub_bar.ocr_full_clicked.connect(self.ocr_full_image)
+        self.sub_bar.ocr_qr_clicked.connect(self.scan_codes_full_image)
         self.sub_bar.ocr_translate_clicked.connect(self.translate_full_image)
 
         self.rotate_controls.op_triggered.connect(self.img_label.apply_orthogonal_transform)
@@ -14995,6 +15366,19 @@ class ImageEditorDialog(QDialog):
         final_img = self.get_final_static_image()
         if final_img is not None and not final_img.isNull():
             self.process_ocr(final_img)
+
+    def scan_codes_full_image(self):
+        self._prepare_final_snapshot()
+        final_img = self.get_final_static_image()
+        if final_img is None or final_img.isNull():
+            return
+        codes = detect_codes_in_image(final_img)
+        if not codes:
+            QMessageBox.information(self, "二维码 / 条码识别", "未在当前图片中检测到可解码的二维码或条形码。")
+            return
+        QApplication.clipboard().setText(codes[0]["text"])
+        dlg = OcrResultDialog("", self, detected_codes=codes, source_image=final_img.toImage())
+        exec_dialog_nonmodal(dlg)
 
     def translate_full_image(self):
         if self._ocr_busy:

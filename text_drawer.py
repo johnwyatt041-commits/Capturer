@@ -2668,13 +2668,14 @@ class TextDrawerWindow(QWidget):
             }
         """)
 
-        act_edit = act_copy = act_copy_plain = act_pin = act_del = None
+        act_edit = act_copy = act_copy_plain = act_qr = act_pin = act_del = None
         if target_idx is not None and 0 <= target_idx < len(self.items):
             it = self.items[target_idx]
             act_edit = menu.addAction("✏️ 编辑内容")
             act_copy = menu.addAction("📋 复制（保留格式）" if it.is_rich else "📋 复制内容")
             if it.is_rich:
                 act_copy_plain = menu.addAction("📄 仅复制纯文本")
+            act_qr = menu.addAction("🔲 生成二维码")
             act_pin = menu.addAction("📌 取消置顶" if it.pinned else "📌 置顶到最前")
             act_del = menu.addAction("🗑️ 删除此条")
             menu.addSeparator()
@@ -2708,6 +2709,16 @@ class TextDrawerWindow(QWidget):
                 return
             if act_copy_plain is not None and chosen == act_copy_plain:
                 self.copy_item_to_clipboard(it, plain_only=True, tip_pos=gpos)
+                return
+            if act_qr is not None and chosen == act_qr:
+                txt = (it.plain_text or "").strip()
+                if txt:
+                    fn = (
+                        getattr(sys.modules.get("__main__"), "open_text_qr_dialog", None)
+                        or getattr(sys.modules.get("capture"), "open_text_qr_dialog", None)
+                    )
+                    if callable(fn):
+                        fn(txt, parent=None, main_app_ref=self.main_app_ref)
                 return
             if chosen == act_pin:
                 self._toggle_pin_at(target_idx)
