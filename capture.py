@@ -218,7 +218,7 @@ from frosted_ui import FrostedBarWidget, FrostedTrayMenu, create_frosted_pixmap
 # ==========================================
 # 应用版本与在线更新
 # ==========================================
-APP_VERSION = "1.6.5"
+APP_VERSION = "1.6.6"
 GITHUB_REPO = "johnwyatt041-commits/Capturer"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -1724,9 +1724,11 @@ def make_ui_font(pt_size=9, weight=QFont.Normal, mono=False, pixel_size=None):
     """构造统一的现代无衬线/等宽 QFont，关闭 FreeType 强制网格对齐并启用高质量灰度抗锯齿。"""
     _configure_ui_font_system()
     family = _UI_MONO_FAMILY if mono else _UI_PRIMARY_FAMILY
-    font = QFont(family, -1 if pixel_size is not None else pt_size, weight)
+    font = QFont(family, -1, int(weight))
     if pixel_size is not None:
         font.setPixelSize(max(1, int(pixel_size)))
+    else:
+        font.setPointSizeF(max(1.0, float(pt_size)))
     font.setStyleStrategy(QFont.PreferAntialias | QFont.PreferQuality)
     font.setHintingPreference(QFont.PreferNoHinting)
     return font

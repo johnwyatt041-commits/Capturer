@@ -252,7 +252,8 @@ def _drawer_ui_font(pt_size, weight=QFont.Normal):
             _DRAWER_FONT_FAMILY = "Segoe UI"
         else:
             _DRAWER_FONT_FAMILY = "Microsoft YaHei UI"
-    font = QFont(_DRAWER_FONT_FAMILY or "Microsoft YaHei UI", pt_size, weight)
+    font = QFont(_DRAWER_FONT_FAMILY or "Microsoft YaHei UI", -1, int(weight))
+    font.setPointSizeF(max(1.0, float(pt_size)))
     font.setStyleStrategy(QFont.PreferAntialias | QFont.PreferQuality)
     font.setHintingPreference(QFont.PreferNoHinting)
     return font
@@ -3185,6 +3186,12 @@ class PinDrawerWindow(QWidget):
         if target_item.is_video and target_item.video_path and os.path.isfile(target_item.video_path):
             vpath = target_item.video_path
             _set_clipboard_file_url(vpath)
+            grabber = QWidget.mouseGrabber()
+            if grabber is not None:
+                try:
+                    grabber.releaseMouse()
+                except Exception:
+                    pass
             mime = QMimeData()
             mime.setUrls([QUrl.fromLocalFile(vpath)])
             drag = QDrag(self)

@@ -256,6 +256,26 @@ class TestLanMediaShareHotspotAndVideoPin(unittest.TestCase):
                     self.assertNotEqual(os.path.abspath(item.video_path), os.path.abspath(src_mp4))
                     self.assertTrue(os.path.isfile(src_mp4))
 
+                    # 2.5) Regression: expanded paintEvent with video card & hover preview must not crash (float QFont bug)
+                    drawer.edge_radar_timer.stop()
+                    drawer.slide_anim.stop()
+                    drawer.set_drawer_width(drawer._target_expanded_width)
+                    drawer._recalc_slot_targets()
+                    for it in drawer.items:
+                        it.current_x, it.current_y = it.target_x, it.target_y
+                    drawer.hovered_card_index = 0
+                    pm_drawer = drawer.grab()
+                    self.assertFalse(pm_drawer.isNull())
+                    from PyQt5.QtCore import QRect
+                    drawer.hover_preview.show_for_item(
+                        item,
+                        QRect(1700, 90, 96, 96),
+                        drawer.geometry(),
+                        QRect(0, 0, 1920, 1080),
+                    )
+                    self.assertFalse(drawer.hover_preview.grab().isNull())
+                    drawer._hide_hover_preview()
+
                     # 3) Reload from index.json restores video card cleanly
                     reloaded = pin_drawer.DrawerStorage.load_items()
                     self.assertEqual(len(reloaded), 1)

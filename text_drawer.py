@@ -96,7 +96,8 @@ def _text_ui_font(point_size=9, weight=QFont.Normal):
                 break
         if _TEXT_FONT_FAMILY is None:
             _TEXT_FONT_FAMILY = QApplication.font().family()
-    f = QFont(_TEXT_FONT_FAMILY, point_size, weight)
+    f = QFont(_TEXT_FONT_FAMILY, -1, int(weight))
+    f.setPointSizeF(max(1.0, float(point_size)))
     f.setStyleStrategy(QFont.PreferAntialias | QFont.PreferQuality)
     return f
 
