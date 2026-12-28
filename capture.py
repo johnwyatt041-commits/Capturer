@@ -18848,15 +18848,52 @@ def find_updater_executable():
     return None
 
 
+def _extract_updater_from_zip(zip_path, dest_path):
+    """优先从已校验的新版目录 zip 包中提取新版 Updater.exe，防止旧版更新器缺陷阻塞升级。"""
+    if not zip_path or not str(zip_path).lower().endswith(".zip") or not os.path.isfile(zip_path):
+        return None
+    import zipfile
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            target_member = None
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                norm = member.filename.replace("\\", "/")
+                parts = [p for p in norm.split("/") if p not in ("", ".")]
+                if not parts or any(p == ".." for p in parts):
+                    continue
+                if parts[-1].lower() == "updater.exe":
+                    target_member = member
+                    break
+            if target_member is None:
+                return None
+            with zf.open(target_member, "r") as src_f, open(dest_path, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+        # 校验提取出的 Updater.exe 为有效 Windows PE 可执行文件
+        if os.path.getsize(dest_path) < 1024:
+            raise RuntimeError("Updater.exe size invalid")
+        with open(dest_path, "rb") as f:
+            if f.read(2) != b"MZ":
+                raise RuntimeError("Updater.exe header invalid")
+        return dest_path
+    except Exception as e:
+        logging.debug("从更新包提取新版 Updater.exe 失败，回退使用本地更新器: %s", e)
+        _safe_remove_path(dest_path)
+        return None
+
+
 def launch_updater_process(new_exe, info):
     if not getattr(sys, "frozen", False):
         raise RuntimeError("自动更新只支持打包后的 exe")
-    updater = find_updater_executable()
-    if not updater:
-        raise RuntimeError("未找到内置更新器 Updater.exe，请到发布页手动下载")
     os.makedirs(UPDATE_DIR, exist_ok=True)
     temp_updater = os.path.join(tempfile.gettempdir(), f"CaptureUpdater-{int(time.time())}.exe")
-    shutil.copy2(updater, temp_updater)
+    extracted = _extract_updater_from_zip(new_exe, temp_updater)
+    if not extracted:
+        updater = find_updater_executable()
+        if not updater:
+            raise RuntimeError("未找到内置更新器 Updater.exe，请到发布页手动下载")
+        shutil.copy2(updater, temp_updater)
     cmd = [
         temp_updater,
         "--pid", str(os.getpid()),

@@ -417,6 +417,29 @@ class TestP0Item3InstallerAndUpdater(unittest.TestCase):
         with open(self.marker_file, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "old-working-version")
 
+    def test_updater_spec_does_not_exclude_urllib(self):
+        spec_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Updater.spec")
+        with open(spec_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertNotIn("'urllib'", content)
+        self.assertNotIn('"urllib"', content)
+
+    def test_extract_updater_from_zip_prefers_new_valid_pe(self):
+        good_zip = self._make_zip_pkg(
+            "with_updater.zip",
+            {"Capture/Capture.exe": self.good_pe, "Capture/_internal/Updater.exe": self.good_pe},
+        )
+        out_exe = os.path.join(self.tmp_dir, "extracted_updater.exe")
+        res = capture._extract_updater_from_zip(good_zip, out_exe)
+        self.assertEqual(res, out_exe)
+        self.assertTrue(os.path.isfile(out_exe))
+        self.assertEqual(updater.sha256_file(out_exe), updater.sha256_file(self.good_pe))
+
+        bad_zip = self._make_zip_pkg("bad_updater.zip", {"Capture/_internal/Updater.exe": b"not-a-pe" * 200})
+        bad_out = os.path.join(self.tmp_dir, "bad_extracted_updater.exe")
+        self.assertIsNone(capture._extract_updater_from_zip(bad_zip, bad_out))
+        self.assertFalse(os.path.exists(bad_out))
+
 
 class TestP0Item4PersistenceAndF3Sync(unittest.TestCase):
     @classmethod
