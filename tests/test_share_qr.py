@@ -1,10 +1,11 @@
 import os
+import shutil
 import sys
-import threading
-import time
+import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -12,12 +13,14 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+import cv2
+import numpy as np
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QPixmap
 from PyQt5.QtWidgets import QApplication
 
 import capture
-from server import share_relay
+import pin_drawer
 
 
 def _make_sample_pixmap(w=120, h=80, color="#005FB8"):
@@ -26,12 +29,28 @@ def _make_sample_pixmap(w=120, h=80, color="#005FB8"):
     return pm
 
 
-class TestDualModeImageShareQr(unittest.TestCase):
+def _make_sample_mp4(path, frames=12, width=160, height=120, fps=10.0):
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(path, fourcc, fps, (width, height))
+    assert writer.isOpened(), f"Failed to open VideoWriter for {path}"
+    try:
+        for i in range(frames):
+            img = np.zeros((height, width, 3), dtype=np.uint8)
+            img[:, :] = (30 + i * 15, 100, 200 - i * 10)
+            cv2.rectangle(img, (10 + i * 5, 20), (50 + i * 5, 80), (255, 255, 255), -1)
+            writer.write(img)
+    finally:
+        writer.release()
+    assert os.path.isfile(path) and os.path.getsize(path) > 0
+    return path
+
+
+class TestLanMediaShareHotspotAndVideoPin(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._app = QApplication.instance() or QApplication(sys.argv)
 
-    def test_lan_share_server_serves_preview_and_original_and_stops(self):
+    def test_lan_image_share_server_preview_download_and_stop(self):
         pm = _make_sample_pixmap()
         png = capture._pixmap_to_png_bytes(pm)
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
@@ -40,113 +59,222 @@ class TestDualModeImageShareQr(unittest.TestCase):
         port = srv.start()
         try:
             self.assertGreater(port, 0)
-            # Preview HTML
             with urllib.request.urlopen(srv.url_for_ip("127.0.0.1"), timeout=5) as resp:
                 html_body = resp.read().decode("utf-8")
                 self.assertEqual(resp.status, 200)
                 self.assertIn("no-store", resp.headers.get("Cache-Control", ""))
                 self.assertIn("保存原图", html_body)
 
-            # Raw PNG download
             dl_url = f"http://127.0.0.1:{port}/i/{srv.token}?download=1"
             with urllib.request.urlopen(dl_url, timeout=5) as resp:
                 got = resp.read()
                 self.assertEqual(got, png)
                 self.assertIn("attachment", resp.headers.get("Content-Disposition", ""))
 
-            # Wrong token -> 404
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/i/wrong_token", timeout=5)
             self.assertEqual(ctx.exception.code, 404)
         finally:
             srv.stop()
 
-        # After stop, connection is refused
         with self.assertRaises(Exception):
             urllib.request.urlopen(f"http://127.0.0.1:{port}/i/{srv.token}", timeout=1.5)
 
-    def test_ubuntu_relay_auth_head_post_access_ttl_and_delete(self):
-        secret = "test_upload_secret_123456"
-        httpd = share_relay.start_relay_server(
-            host="127.0.0.1", port=0, upload_token=secret,
-            idle_ttl=10.0, post_access_ttl=0.35,
+    def test_lan_video_share_server_streaming_and_range_requests(self):
+        with tempfile.TemporaryDirectory() as td:
+            mp4_path = _make_sample_mp4(os.path.join(td, "clip.mp4"))
+            with open(mp4_path, "rb") as f:
+                raw_mp4 = f.read()
+
+            srv = capture.LanMediaShareServer(file_path=mp4_path, filename="clip.mp4", media_kind="video", bind_host="127.0.0.1")
+            port = srv.start()
+            try:
+                # 1) HTML video preview page
+                with urllib.request.urlopen(srv.url_for_ip("127.0.0.1"), timeout=5) as resp:
+                    html_body = resp.read().decode("utf-8")
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("<video", html_body)
+                    self.assertIn("playsinline", html_body)
+                    self.assertIn("下载视频", html_body)
+
+                media_url = f"http://127.0.0.1:{port}/i/{srv.token}"
+
+                # 2) HEAD exposes Accept-Ranges & Content-Length
+                req_head = urllib.request.Request(media_url, method="HEAD")
+                with urllib.request.urlopen(req_head, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Accept-Ranges"), "bytes")
+                    self.assertEqual(resp.headers.get("Content-Type"), "video/mp4")
+                    self.assertEqual(int(resp.headers.get("Content-Length")), len(raw_mp4))
+
+                # 3) Byte range 0-63 -> 206 Partial Content
+                req_r1 = urllib.request.Request(media_url, headers={"Range": "bytes=0-63"})
+                with urllib.request.urlopen(req_r1, timeout=5) as resp:
+                    self.assertEqual(resp.status, 206)
+                    self.assertEqual(resp.headers.get("Content-Range"), f"bytes 0-63/{len(raw_mp4)}")
+                    self.assertEqual(resp.read(), raw_mp4[:64])
+
+                # 4) Suffix range -32 -> 206 Partial Content
+                req_r2 = urllib.request.Request(media_url, headers={"Range": "bytes=-32"})
+                with urllib.request.urlopen(req_r2, timeout=5) as resp:
+                    self.assertEqual(resp.status, 206)
+                    self.assertEqual(resp.read(), raw_mp4[-32:])
+
+                # 5) Invalid range -> 416
+                req_bad = urllib.request.Request(media_url, headers={"Range": f"bytes={len(raw_mp4) + 100}-"})
+                with self.assertRaises(urllib.error.HTTPError) as ctx_416:
+                    urllib.request.urlopen(req_bad, timeout=5)
+                self.assertEqual(ctx_416.exception.code, 416)
+
+                # 6) Full attachment download
+                with urllib.request.urlopen(media_url + "?download=1", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("attachment", resp.headers.get("Content-Disposition", ""))
+                    self.assertEqual(resp.read(), raw_mp4)
+            finally:
+                srv.stop()
+
+    def test_wifi_qr_payload_escaping_and_hotspot_ip_priority(self):
+        self.assertEqual(
+            capture.format_wifi_qr_payload("My;Hotspot:1", r"p@ss\w,ord"),
+            r"WIFI:T:WPA;S:My\;Hotspot\:1;P:p@ss\\w\,ord;;",
         )
-        port = httpd.server_address[1]
-        base = f"http://127.0.0.1:{port}"
-        th = threading.Thread(target=httpd.serve_forever, daemon=True)
-        th.start()
-        try:
-            png = capture._pixmap_to_png_bytes(_make_sample_pixmap())
+        self.assertEqual(capture.format_wifi_qr_payload("OpenNet", ""), "WIFI:T:nopass;S:OpenNet;;")
+        self.assertLess(
+            capture._ipv4_priority_key("192.168.137.1", prefer_hotspot=True),
+            capture._ipv4_priority_key("192.168.1.50", prefer_hotspot=True),
+        )
 
-            # 1) Non-HTTPS external URL rejected by client policy
-            with self.assertRaises(ValueError):
-                capture.upload_image_to_share_server(png, "http://example.com/share", secret)
-
-            # 2) Wrong token -> 401
-            with self.assertRaises(RuntimeError) as ctx_auth:
-                capture.upload_image_to_share_server(png, base, "wrong_secret")
-            self.assertIn("401", str(ctx_auth.exception))
-
-            # 3) Non-image bytes rejected -> 400
-            req_bad = urllib.request.Request(
-                f"{base}/upload", data=b"not a real image payload", method="POST",
-                headers={"Authorization": f"Bearer {secret}"},
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
-                urllib.request.urlopen(req_bad, timeout=5)
-            self.assertEqual(ctx_bad.exception.code, 400)
-
-            # 4) Valid upload -> HEAD does NOT trigger post-access TTL countdown
-            res = capture.upload_image_to_share_server(png, base, secret, filename="shot.png")
-            tok = res["token"]
-            req_head = urllib.request.Request(f"{base}/i/{tok}", method="HEAD")
-            with urllib.request.urlopen(req_head, timeout=5) as resp_h:
-                self.assertEqual(resp_h.status, 200)
-            time.sleep(0.45)  # Longer than post_access_ttl=0.35s, but HEAD must NOT have started it!
-            # First real GET still works, AND immediate second GET (e.g. WeChat long-press save) also works!
-            with urllib.request.urlopen(f"{base}/v/{tok}", timeout=5) as r1:
-                self.assertEqual(r1.status, 200)
-            with urllib.request.urlopen(f"{base}/i/{tok}", timeout=5) as r2:
-                self.assertEqual(r2.read(), png)
-
-            # After post_access_ttl (0.35s) elapses from first GET -> auto destroyed (404)
-            time.sleep(0.45)
-            with self.assertRaises(urllib.error.HTTPError) as ctx_exp:
-                urllib.request.urlopen(f"{base}/i/{tok}", timeout=5)
-            self.assertEqual(ctx_exp.exception.code, 404)
-
-            # 5) Immediate DELETE destroys before expiry
-            res2 = capture.upload_image_to_share_server(png, base, secret, filename="shot2.png")
-            tok2 = res2["token"]
-            self.assertTrue(capture.delete_from_share_server(base, tok2, secret))
-            with self.assertRaises(urllib.error.HTTPError) as ctx_del:
-                urllib.request.urlopen(f"{base}/i/{tok2}", timeout=5)
-            self.assertEqual(ctx_del.exception.code, 404)
-        finally:
-            httpd._stop_sweeper_evt.set()
-            httpd.shutdown()
-            httpd.server_close()
-
-    def test_dialog_defaults_to_lan_and_token_is_dpapi_protected(self):
-        self.assertIn("share_server_token", capture._SECRET_SETTINGS_KEYS)
+    def test_share_dialog_no_relay_tabs_and_collapsible_hotspot_qr(self):
         pm = _make_sample_pixmap()
         dlg = capture.ImageShareQrDialog(pm)
         try:
             self.assertFalse(bool(dlg.windowFlags() & Qt.WindowContextHelpButtonHint))
-            self.assertTrue(dlg.btn_mode_lan.isChecked())
+            self.assertFalse(hasattr(dlg, "btn_mode_relay"))
+            self.assertTrue(dlg.hotspot_panel.isHidden())
             self.assertIsNotNone(dlg._lan_server)
             self.assertIsNotNone(dlg._qr_pixmap)
-            self.assertTrue(dlg._current_url.startswith("http://"))
+
             decoded = capture.detect_codes_in_image(dlg._qr_pixmap)
             self.assertEqual(decoded[0]["text"], dlg._current_url)
+
+            # Simulate hotspot enabled -> generates decodable WIFI QR code
+            dlg._apply_hotspot_info({
+                "supported": True,
+                "on": True,
+                "ssid": "TestPC-AP",
+                "passphrase": "secret123",
+                "reason": "",
+            })
+            self.assertFalse(dlg.hotspot_qr_wrap.isHidden())
+            hs_pm = dlg.hotspot_qr_label.pixmap()
+            self.assertIsNotNone(hs_pm)
+            hs_decoded = capture.detect_codes_in_image(hs_pm)
+            self.assertTrue(any(c["text"] == "WIFI:T:WPA;S:TestPC-AP;P:secret123;;" for c in hs_decoded))
+
             port = dlg._lan_server.port
             tok = dlg._lan_server.token
         finally:
             dlg.close()
-        # Dialog close stops LAN server immediately
+
         self.assertIsNone(dlg._lan_server)
         with self.assertRaises(Exception):
             urllib.request.urlopen(f"http://127.0.0.1:{port}/i/{tok}", timeout=1.0)
+
+    def test_settings_dialog_has_drawer_video_limit_and_no_relay_inputs(self):
+        dlg = capture.SettingsDialog()
+        try:
+            self.assertTrue(hasattr(dlg, "spin_drawer_video_max_mb"))
+            self.assertEqual(dlg.spin_drawer_video_max_mb.minimum(), 10)
+            self.assertEqual(dlg.spin_drawer_video_max_mb.maximum(), 2048)
+            self.assertFalse(hasattr(dlg, "input_share_server_url"))
+            self.assertFalse(hasattr(dlg, "input_share_server_token"))
+        finally:
+            dlg.close()
+
+    def test_video_pin_window_playback_seek_boss_and_cleanup(self):
+        os.makedirs(capture.REC_TEMP_FOLDER, exist_ok=True)
+        staged = os.path.join(capture.REC_TEMP_FOLDER, f"test_vpin_{os.getpid()}.mp4")
+        _make_sample_mp4(staged, frames=12, width=200, height=140, fps=12.0)
+
+        vpin = capture.VideoPinWindow(staged, main_app_ref=None, owns_file=True)
+        try:
+            self.assertTrue(vpin.is_video_pin)
+            self.assertEqual(vpin.video_w, 200)
+            self.assertEqual(vpin.video_h, 140)
+            self.assertFalse(vpin.pixmap.isNull())
+
+            vpin.seek_to_frame(5)
+            self.assertEqual(vpin.current_frame, 5)
+
+            vpin.toggle_play()
+            self.assertFalse(vpin.is_playing)
+            vpin.toggle_play()
+            self.assertTrue(vpin.is_playing)
+
+            vpin.cycle_playback_speed()
+            self.assertEqual(vpin.playback_speed, 1.5)
+
+            vpin.pause_for_boss_hide()
+            self.assertFalse(vpin.is_playing)
+            vpin.resume_after_boss_show()
+            self.assertTrue(vpin.is_playing)
+        finally:
+            vpin.close()
+
+        self.assertIsNone(vpin.cap)
+        self.assertFalse(os.path.exists(staged))
+
+    def test_pin_drawer_video_persistence_and_size_limit(self):
+        with tempfile.TemporaryDirectory() as td:
+            drawer_dir = os.path.join(td, "drawer")
+            index_file = os.path.join(drawer_dir, "drawer_index.json")
+            src_mp4 = _make_sample_mp4(os.path.join(td, "source_video.mp4"), frames=10, width=180, height=120, fps=10.0)
+
+            orig_dir, orig_idx = pin_drawer.DRAWER_DIR, pin_drawer.INDEX_FILE
+            pin_drawer.DRAWER_DIR = drawer_dir
+            pin_drawer.INDEX_FILE = index_file
+            try:
+                drawer = pin_drawer.PinDrawerWindow(main_app=None)
+                try:
+                    # 1) Size limit enforcement rejects oversized video without deleting source
+                    with mock.patch.object(pin_drawer, "_get_drawer_video_max_mb", return_value=0):
+                        ok_too_big = drawer.add_video_file(src_mp4, silent_errors=True)
+                    self.assertFalse(ok_too_big)
+                    self.assertEqual(len(drawer.items), 0)
+                    self.assertTrue(os.path.isfile(src_mp4))
+
+                    # 2) Valid add copies video atomically into drawer & preserves original
+                    with mock.patch.object(pin_drawer, "_get_drawer_video_max_mb", return_value=100):
+                        ok_added = drawer.add_video_file(src_mp4, keep_open_ms=0, silent_errors=True)
+                    self.assertTrue(ok_added)
+                    self.assertEqual(len(drawer.items), 1)
+                    item = drawer.items[0]
+                    self.assertTrue(item.is_video)
+                    self.assertTrue(os.path.isfile(item.video_path))
+                    self.assertTrue(os.path.isfile(item.filepath))
+                    self.assertNotEqual(os.path.abspath(item.video_path), os.path.abspath(src_mp4))
+                    self.assertTrue(os.path.isfile(src_mp4))
+
+                    # 3) Reload from index.json restores video card cleanly
+                    reloaded = pin_drawer.DrawerStorage.load_items()
+                    self.assertEqual(len(reloaded), 1)
+                    self.assertTrue(reloaded[0].is_video)
+                    self.assertEqual(reloaded[0].width, 180)
+                    self.assertEqual(reloaded[0].height, 120)
+                    self.assertFalse(reloaded[0].pixmap.isNull())
+
+                    # 4) Removing item cleans up both video & thumb inside drawer, never touching source
+                    v_stored, t_stored = item.video_path, item.filepath
+                    pin_drawer.DrawerStorage.remove_item_file(item)
+                    self.assertFalse(os.path.exists(v_stored))
+                    self.assertFalse(os.path.exists(t_stored))
+                    self.assertTrue(os.path.isfile(src_mp4))
+                finally:
+                    drawer.close()
+            finally:
+                pin_drawer.DRAWER_DIR = orig_dir
+                pin_drawer.INDEX_FILE = orig_idx
 
 
 if __name__ == "__main__":

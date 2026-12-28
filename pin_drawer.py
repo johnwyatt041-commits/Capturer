@@ -40,6 +40,103 @@ from PyQt5.QtGui import (
 SUPPORTED_DROP_IMAGE_EXTS = {
     '.png', '.jpg', '.jpeg', '.bmp', '.webp', '.gif', '.tif', '.tiff', '.ico', '.jfif'
 }
+SUPPORTED_DROP_VIDEO_EXTS = {
+    '.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v'
+}
+
+
+def _format_video_duration(seconds):
+    sec = max(0, int(round(float(seconds or 0.0))))
+    h = sec // 3600
+    m = (sec % 3600) // 60
+    s = sec % 60
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def _format_file_size(num_bytes):
+    n = max(0, int(num_bytes or 0))
+    if n >= 1024 * 1024:
+        return f"{n / (1024.0 * 1024.0):.1f} MB"
+    kb = max(1, int(round(n / 1024.0)))
+    return f"{kb} KB"
+
+
+def probe_video_metadata(video_path):
+    """探测本地视频的宽高、帧率、时长与代表帧缩略图；始终释放 VideoCapture 句柄。"""
+    if not video_path or not os.path.isfile(video_path):
+        return None
+    cap = None
+    try:
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            return None
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if fps <= 0.1 or fps > 240.0:
+            fps = 30.0
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        ret, frame = cap.read()
+        if not ret or frame is None:
+            return None
+        # 若首帧几乎纯黑且视频较长，尝试取约 1 秒处帧作为更清晰缩略图
+        if frame.mean() < 12.0 and frame_count > 10:
+            probe_idx = min(frame_count - 1, max(1, int(min(fps, frame_count * 0.15))))
+            cap.set(cv2.CAP_PROP_POS_FRAMES, probe_idx)
+            ret2, frame2 = cap.read()
+            if ret2 and frame2 is not None:
+                frame = frame2
+        if w <= 0 or h <= 0:
+            h, w = frame.shape[:2]
+        rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        fh, fw = rgb.shape[:2]
+        qimg = QImage(rgb.data, fw, fh, rgb.strides[0], QImage.Format_RGB888).copy()
+        pix = QPixmap.fromImage(qimg)
+        if pix.isNull():
+            return None
+        duration = (float(frame_count) / fps) if frame_count > 0 else 0.0
+        return {
+            "pixmap": pix,
+            "width": int(w),
+            "height": int(h),
+            "fps": float(fps),
+            "frame_count": int(frame_count),
+            "duration": float(duration),
+            "file_size": int(os.path.getsize(video_path)),
+        }
+    except Exception as e:
+        logging.warning("探测视频元数据失败 (%s): %s", video_path, e)
+        return None
+    finally:
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+
+def _get_capture_module():
+    """安全获取主程序 capture 模块，避免在打包为 __main__ 时重复导入。"""
+    main_mod = sys.modules.get("__main__")
+    if main_mod is not None and hasattr(main_mod, "load_settings"):
+        return main_mod
+    cap_mod = sys.modules.get("capture")
+    if cap_mod is not None:
+        return cap_mod
+    return None
+
+
+def _get_drawer_video_max_mb():
+    cap_mod = _get_capture_module()
+    if cap_mod is not None and hasattr(cap_mod, "load_settings"):
+        try:
+            val = int(cap_mod.load_settings().get("drawer_video_max_mb", 100) or 100)
+            return max(10, min(2048, val))
+        except Exception:
+            pass
+    return 100
 
 _HWND_TOPMOST = -1
 _SWP_NOSIZE = 0x0001
@@ -54,7 +151,7 @@ _SW_SHOWNOACTIVATE = 4
 
 
 def _mime_has_candidate_images(mime_data):
-    """快速判断拖拽 MIME 数据中是否包含本地图片文件或内存图片（避免拖动中阻塞读盘）。"""
+    """快速判断拖拽 MIME 数据中是否包含本地图片/视频文件或内存图片（避免拖动中阻塞读盘）。"""
     if mime_data is None:
         return False
     if mime_data.hasUrls():
@@ -62,12 +159,29 @@ def _mime_has_candidate_images(mime_data):
             if not url.isLocalFile():
                 continue
             local_path = url.toLocalFile()
-            if local_path and os.path.splitext(local_path)[1].lower() in SUPPORTED_DROP_IMAGE_EXTS:
+            ext = os.path.splitext(local_path)[1].lower() if local_path else ""
+            if ext in SUPPORTED_DROP_IMAGE_EXTS or ext in SUPPORTED_DROP_VIDEO_EXTS:
                 if os.path.isfile(local_path):
                     return True
     if mime_data.hasImage():
         return True
     return False
+
+
+def _extract_video_paths_from_mimedata(mime_data):
+    """从拖拽释放的 MIME 数据中提取所有本地视频文件路径列表。"""
+    videos = []
+    if mime_data is None or not mime_data.hasUrls():
+        return videos
+    for url in mime_data.urls():
+        if not url.isLocalFile():
+            continue
+        local_path = url.toLocalFile()
+        if not local_path or not os.path.isfile(local_path):
+            continue
+        if os.path.splitext(local_path)[1].lower() in SUPPORTED_DROP_VIDEO_EXTS:
+            videos.append(local_path)
+    return videos
 
 
 def _load_pixmap_from_path(path):
@@ -508,13 +622,22 @@ INDEX_FILE = os.path.join(DRAWER_DIR, "drawer_index.json")
 
 
 class DrawerItem:
-    """抽屉内单张截图数据模型"""
-    def __init__(self, item_id, pixmap, zoom_factor=1.0, timestamp=None, filepath=None, width=None, height=None):
-        self.id = item_id or f"pin_{int(time.time()*1000)}_{uuid.uuid4().hex[:6]}"
+    """抽屉内单条媒体卡片数据模型（支持截图图片与本地视频）。"""
+    def __init__(self, item_id, pixmap, zoom_factor=1.0, timestamp=None, filepath=None,
+                 width=None, height=None, media_type="image", video_path=None,
+                 duration=0.0, file_size=0, fps=30.0, source_video_path=None):
+        self.media_type = "video" if media_type == "video" else "image"
+        prefix = "vid" if self.media_type == "video" else "pin"
+        self.id = item_id or f"{prefix}_{int(time.time()*1000)}_{uuid.uuid4().hex[:6]}"
         self.pixmap = pixmap
         self.zoom_factor = float(zoom_factor) if zoom_factor else 1.0
         self.timestamp = timestamp or time.time()
         self.filepath = filepath
+        self.video_path = video_path
+        self.source_video_path = source_video_path
+        self.duration = float(duration or 0.0)
+        self.file_size = int(file_size or 0)
+        self.fps = float(fps or 30.0)
         self.width = width or (pixmap.width() if pixmap else 100)
         self.height = height or (pixmap.height() if pixmap else 100)
 
@@ -530,9 +653,13 @@ class DrawerItem:
         self.current_y = 0.0
         self.target_y = 0.0
 
+    @property
+    def is_video(self):
+        return self.media_type == "video"
+
 
 class DrawerStorage:
-    """抽屉持久化存储管理器"""
+    """抽屉持久化存储管理器（图片 PNG + 视频流式原子拷贝）。"""
     @staticmethod
     def ensure_dir():
         os.makedirs(DRAWER_DIR, exist_ok=True)
@@ -551,22 +678,60 @@ class DrawerStorage:
                 return items
 
             for rec in records:
+                mtype = "video" if rec.get("media_type") == "video" else "image"
                 fp = rec.get('filepath', '')
-                if not os.path.isabs(fp):
+                if fp and not os.path.isabs(fp):
                     fp = os.path.join(DRAWER_DIR, fp)
-                if os.path.exists(fp):
-                    pix = QPixmap(fp)
-                    if not pix.isNull():
-                        item = DrawerItem(
-                            item_id=rec.get('id'),
-                            pixmap=pix,
-                            zoom_factor=rec.get('zoom_factor', 1.0),
-                            timestamp=rec.get('timestamp', time.time()),
-                            filepath=fp,
-                            width=rec.get('width', pix.width()),
-                            height=rec.get('height', pix.height())
-                        )
-                        items.append(item)
+
+                if mtype == "video":
+                    vp = rec.get("video_path", "")
+                    if vp and not os.path.isabs(vp):
+                        vp = os.path.join(DRAWER_DIR, vp)
+                    if not vp or not os.path.isfile(vp):
+                        continue
+                    pix = QPixmap(fp) if (fp and os.path.exists(fp)) else QPixmap()
+                    meta = None
+                    if pix.isNull():
+                        meta = probe_video_metadata(vp)
+                        if meta is None:
+                            continue
+                        pix = meta["pixmap"]
+                    fsize = int(rec.get("file_size") or 0)
+                    if fsize <= 0:
+                        try:
+                            fsize = int(os.path.getsize(vp))
+                        except OSError:
+                            fsize = 0
+                    item = DrawerItem(
+                        item_id=rec.get('id'),
+                        pixmap=pix,
+                        zoom_factor=rec.get('zoom_factor', 1.0),
+                        timestamp=rec.get('timestamp', time.time()),
+                        filepath=fp if (fp and os.path.exists(fp)) else None,
+                        width=rec.get('width', (meta["width"] if meta else pix.width())),
+                        height=rec.get('height', (meta["height"] if meta else pix.height())),
+                        media_type="video",
+                        video_path=vp,
+                        duration=rec.get('duration', (meta["duration"] if meta else 0.0)),
+                        file_size=fsize,
+                        fps=rec.get('fps', (meta["fps"] if meta else 30.0)),
+                    )
+                    items.append(item)
+                else:
+                    if fp and os.path.exists(fp):
+                        pix = QPixmap(fp)
+                        if not pix.isNull():
+                            item = DrawerItem(
+                                item_id=rec.get('id'),
+                                pixmap=pix,
+                                zoom_factor=rec.get('zoom_factor', 1.0),
+                                timestamp=rec.get('timestamp', time.time()),
+                                filepath=fp,
+                                width=rec.get('width', pix.width()),
+                                height=rec.get('height', pix.height()),
+                                media_type="image",
+                            )
+                            items.append(item)
         except Exception as e:
             logging.error("加载抽屉持久化数据失败: %s", e, exc_info=True)
         return items
@@ -583,6 +748,35 @@ class DrawerStorage:
             return os.path.commonpath([base, target]) == base and target != base
         except (ValueError, OSError):
             return False
+
+    @staticmethod
+    def _atomic_copy_file(src_path, dst_path):
+        """64KB 分块原子拷贝大文件，避免内存暴涨或写入中断残留半截文件。"""
+        if not src_path or not os.path.isfile(src_path):
+            raise FileNotFoundError(f"源文件不存在: {src_path}")
+        parent = os.path.dirname(os.path.abspath(dst_path))
+        os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{dst_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with open(src_path, "rb") as rf, open(tmp_path, "wb") as wf:
+                while True:
+                    chunk = rf.read(65536)
+                    if not chunk:
+                        break
+                    wf.write(chunk)
+                wf.flush()
+                os.fsync(wf.fileno())
+            if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) <= 0:
+                raise OSError(f"写入视频文件失败: {dst_path}")
+            os.replace(tmp_path, dst_path)
+            return True
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def _atomic_save_pixmap(pixmap, dst_path):
@@ -630,23 +824,59 @@ class DrawerStorage:
             DrawerStorage.ensure_dir()
             records = []
             for item in items:
-                if not item.filepath or not os.path.exists(item.filepath):
-                    filename = f"{item.id}.png"
-                    target_fp = os.path.join(DRAWER_DIR, filename)
-                    if not item.pixmap or item.pixmap.isNull():
-                        raise ValueError("贴图图像数据为空，无法保存")
-                    DrawerStorage._atomic_save_pixmap(item.pixmap, target_fp)
-                    item.filepath = target_fp
-                    newly_created_files.append(target_fp)
+                if item.is_video:
+                    src_vid = item.source_video_path or item.video_path
+                    if not item.video_path or not DrawerStorage._is_within_drawer_dir(item.video_path) or not os.path.exists(item.video_path):
+                        ext = os.path.splitext(src_vid or "")[1].lower()
+                        if ext not in SUPPORTED_DROP_VIDEO_EXTS:
+                            ext = ".mp4"
+                        target_vp = os.path.join(DRAWER_DIR, f"{item.id}{ext}")
+                        DrawerStorage._atomic_copy_file(src_vid, target_vp)
+                        item.video_path = target_vp
+                        item.source_video_path = None
+                        item.file_size = int(os.path.getsize(target_vp))
+                        newly_created_files.append(target_vp)
 
-                records.append({
-                    'id': item.id,
-                    'filepath': os.path.basename(item.filepath),
-                    'width': item.width,
-                    'height': item.height,
-                    'zoom_factor': item.zoom_factor,
-                    'timestamp': item.timestamp
-                })
+                    if not item.filepath or not os.path.exists(item.filepath):
+                        thumb_fp = os.path.join(DRAWER_DIR, f"{item.id}_thumb.png")
+                        if not item.pixmap or item.pixmap.isNull():
+                            raise ValueError("视频缩略图为空，无法保存")
+                        DrawerStorage._atomic_save_pixmap(item.pixmap, thumb_fp)
+                        item.filepath = thumb_fp
+                        newly_created_files.append(thumb_fp)
+
+                    records.append({
+                        'id': item.id,
+                        'media_type': 'video',
+                        'filepath': os.path.basename(item.filepath),
+                        'video_path': os.path.basename(item.video_path),
+                        'width': item.width,
+                        'height': item.height,
+                        'duration': item.duration,
+                        'file_size': item.file_size,
+                        'fps': item.fps,
+                        'zoom_factor': item.zoom_factor,
+                        'timestamp': item.timestamp,
+                    })
+                else:
+                    if not item.filepath or not os.path.exists(item.filepath):
+                        filename = f"{item.id}.png"
+                        target_fp = os.path.join(DRAWER_DIR, filename)
+                        if not item.pixmap or item.pixmap.isNull():
+                            raise ValueError("贴图图像数据为空，无法保存")
+                        DrawerStorage._atomic_save_pixmap(item.pixmap, target_fp)
+                        item.filepath = target_fp
+                        newly_created_files.append(target_fp)
+
+                    records.append({
+                        'id': item.id,
+                        'media_type': 'image',
+                        'filepath': os.path.basename(item.filepath),
+                        'width': item.width,
+                        'height': item.height,
+                        'zoom_factor': item.zoom_factor,
+                        'timestamp': item.timestamp
+                    })
 
             DrawerStorage._atomic_write_json(INDEX_FILE, records)
             return True
@@ -663,12 +893,13 @@ class DrawerStorage:
 
     @staticmethod
     def remove_item_file(item):
-        try:
-            fp = getattr(item, "filepath", "") or ""
-            if fp and DrawerStorage._is_within_drawer_dir(fp) and os.path.exists(fp):
-                os.remove(fp)
-        except Exception as e:
-            logging.warning("删除抽屉本地缓存图片失败: %s", e)
+        for attr in ("filepath", "video_path"):
+            try:
+                fp = getattr(item, attr, "") or ""
+                if fp and DrawerStorage._is_within_drawer_dir(fp) and os.path.exists(fp):
+                    os.remove(fp)
+            except Exception as e:
+                logging.warning("删除抽屉本地缓存文件失败 (%s): %s", attr, e)
 
 
 class PinDragGhost(QWidget):
@@ -848,6 +1079,13 @@ class DrawerHoverPreview(QWidget):
             orig_w=getattr(item, "width", None),
             orig_h=getattr(item, "height", None),
         )
+        if getattr(item, "is_video", False):
+            dur_txt = _format_video_duration(getattr(item, "duration", 0.0))
+            sz_txt = _format_file_size(getattr(item, "file_size", 0))
+            self._res_label = f"▶ {dur_txt} · {sz_txt}"
+            self._hint_label = "双击/拖出视频贴图 · 右键扫码传手机/更多"
+        else:
+            self._hint_label = "拖出贴图 · 拖时右键切 PNG/贴图 · 右键更多"
 
         # 优先放在抽屉正下方并横向对齐悬停卡片；底部空间不足则放到抽屉左侧
         if avail_rect.bottom() - drawer_global_rect.bottom() >= total_h - 4:
@@ -1829,47 +2067,62 @@ class PinDrawerWindow(QWidget):
         QMessageBox.warning(self, "抽屉保存失败", f"{action_desc}失败，原内容已保留：\n{err}")
 
     def on_external_pin_released(self, pin_win, global_pos):
-        """当外部 PinnedWindow 释放鼠标时调用"""
+        """当外部 PinnedWindow / VideoPinWindow 释放鼠标时调用"""
         if not self.drawer_enabled:
             return False
 
         drawer_rect = self.geometry()
-        if self._is_expanded and drawer_rect.contains(global_pos) and pin_win.pixmap:
+        if self._is_expanded and drawer_rect.contains(global_pos):
             ins_slot = self.external_insert_slot if self.external_insert_slot is not None else len(self.items)
             ins_slot = max(0, min(len(self.items), ins_slot))
 
-            new_item = DrawerItem(
-                item_id=None,
-                pixmap=pin_win.pixmap,
-                zoom_factor=getattr(pin_win, '_normal_zoom', getattr(pin_win, 'zoom_factor', 1.0))
-            )
-            nx, ny = self._slot_pos(ins_slot)
-            new_item.current_x = nx
-            new_item.target_x = nx
-            new_item.current_y = ny
-            new_item.target_y = ny
-            self.items.insert(ins_slot, new_item)
-
-            if not DrawerStorage.save_items(self.items):
-                if new_item in self.items:
-                    self.items.remove(new_item)
+            if getattr(pin_win, "is_video_pin", False):
+                vpath = getattr(pin_win, "video_path", "")
+                zoom = getattr(pin_win, "_normal_zoom", getattr(pin_win, "zoom_factor", 1.0))
+                ok = self.add_video_file(vpath, ins_slot=ins_slot, keep_open_ms=300, zoom_factor=zoom)
                 self.external_drag_pin = None
                 self.external_insert_slot = None
-                self._sync_expanded_layout(animate_width=False)
+                if not ok:
+                    self._sync_expanded_layout(animate_width=False)
+                    self.update()
+                    return False
+                pin_win._dropped_to_drawer = True
+                pin_win.close()
+                return True
+
+            if getattr(pin_win, "pixmap", None):
+                new_item = DrawerItem(
+                    item_id=None,
+                    pixmap=pin_win.pixmap,
+                    zoom_factor=getattr(pin_win, '_normal_zoom', getattr(pin_win, 'zoom_factor', 1.0))
+                )
+                nx, ny = self._slot_pos(ins_slot)
+                new_item.current_x = nx
+                new_item.target_x = nx
+                new_item.current_y = ny
+                new_item.target_y = ny
+                self.items.insert(ins_slot, new_item)
+
+                if not DrawerStorage.save_items(self.items):
+                    if new_item in self.items:
+                        self.items.remove(new_item)
+                    self.external_drag_pin = None
+                    self.external_insert_slot = None
+                    self._sync_expanded_layout(animate_width=False)
+                    self.update()
+                    self._notify_save_error("将贴图存入抽屉")
+                    return False
+
+                self.external_drag_pin = None
+                self.external_insert_slot = None
+                self._sync_expanded_layout(animate_width=False, focus_slot=ins_slot)
+
+                pin_win._dropped_to_drawer = True
+                pin_win.close()
+
+                self.auto_retract_timer.start(300)
                 self.update()
-                self._notify_save_error("将贴图存入抽屉")
-                return False
-
-            self.external_drag_pin = None
-            self.external_insert_slot = None
-            self._sync_expanded_layout(animate_width=False, focus_slot=ins_slot)
-
-            pin_win._dropped_to_drawer = True
-            pin_win.close()
-
-            self.auto_retract_timer.start(300)
-            self.update()
-            return True
+                return True
 
         self.external_drag_pin = None
         self.external_insert_slot = None
@@ -1882,8 +2135,103 @@ class PinDrawerWindow(QWidget):
             self.retract()
         return False
 
+    def add_video_file(self, video_path, ins_slot=None, keep_open_ms=900, zoom_factor=1.0, silent_errors=False):
+        """将本地视频复制到抽屉持久化保存（受设置中的抽屉视频大小上限约束，绝不移动或删除源文件）。"""
+        if not video_path or not os.path.isfile(video_path):
+            if not silent_errors:
+                QMessageBox.warning(self, "无法存入视频", "未找到有效的视频文件。")
+            return False
+        max_mb = _get_drawer_video_max_mb()
+        max_bytes = int(max_mb) * 1024 * 1024
+        try:
+            fsize = int(os.path.getsize(video_path))
+        except OSError as e:
+            if not silent_errors:
+                QMessageBox.warning(self, "无法读取视频", f"读取视频文件大小失败：{e}")
+            return False
+        if fsize <= 0:
+            if not silent_errors:
+                QMessageBox.warning(self, "无法存入视频", "视频文件为空。")
+            return False
+        if fsize > max_bytes:
+            if not silent_errors:
+                QMessageBox.warning(
+                    self,
+                    "视频超过抽屉大小上限",
+                    f"该视频大小为 {_format_file_size(fsize)}，超过当前抽屉上限（{max_mb} MB）。\n\n"
+                    f"可在「系统设置 → 通用与保存 → 抽屉视频大小上限」中调大此限制。",
+                )
+            return False
+
+        meta = probe_video_metadata(video_path)
+        if meta is None:
+            if not silent_errors:
+                QMessageBox.warning(self, "无法解析视频", "无法解码该视频文件，请确认视频格式有效。")
+            return False
+
+        if ins_slot is None:
+            ins_slot = len(self.items)
+        ins_slot = max(0, min(len(self.items), int(ins_slot)))
+
+        prev_items = list(self.items)
+        new_item = DrawerItem(
+            item_id=None,
+            pixmap=meta["pixmap"],
+            zoom_factor=zoom_factor,
+            width=meta["width"],
+            height=meta["height"],
+            media_type="video",
+            source_video_path=os.path.abspath(video_path),
+            duration=meta["duration"],
+            file_size=meta["file_size"],
+            fps=meta["fps"],
+        )
+        nx, ny = self._slot_pos(ins_slot)
+        new_item.current_x = nx
+        new_item.target_x = nx
+        new_item.current_y = ny
+        new_item.target_y = ny
+        self.items.insert(ins_slot, new_item)
+
+        if not DrawerStorage.save_items(self.items):
+            self.items = prev_items
+            if not silent_errors:
+                self._notify_save_error("将视频存入抽屉")
+            return False
+
+        self.external_drag_pin = None
+        self.external_insert_slot = None
+        self._sync_expanded_layout(animate_width=False, focus_slot=ins_slot)
+        for it in self.items:
+            it.current_x = it.target_x
+            it.current_y = it.target_y
+        if self.drawer_enabled:
+            if not self._is_expanded:
+                self.expand()
+            if keep_open_ms > 0:
+                self.auto_retract_timer.start(keep_open_ms)
+        self.update()
+        return True
+
+    def add_video_pin_directly(self, video_pin_win):
+        """右键菜单将视频贴图一键存入抽屉（确认持久化成功后再关闭源视频贴图）。"""
+        if not video_pin_win or not getattr(video_pin_win, "video_path", ""):
+            return False
+        ok = self.add_video_file(
+            video_pin_win.video_path,
+            keep_open_ms=800,
+            zoom_factor=getattr(video_pin_win, "zoom_factor", 1.0),
+        )
+        if not ok:
+            return False
+        video_pin_win._dropped_to_drawer = True
+        video_pin_win.close()
+        return True
+
     def add_pin_directly(self, pin_win):
         """右键菜单一键直接存入抽屉"""
+        if getattr(pin_win, "is_video_pin", False):
+            return self.add_video_pin_directly(pin_win)
         if not pin_win or not pin_win.pixmap:
             return False
         new_item = DrawerItem(
@@ -2041,8 +2389,10 @@ class PinDrawerWindow(QWidget):
             event.ignore()
             return
 
-        pixmaps = _extract_pixmaps_from_mimedata(event.mimeData())
-        if not pixmaps:
+        mime = event.mimeData()
+        pixmaps = _extract_pixmaps_from_mimedata(mime)
+        video_paths = _extract_video_paths_from_mimedata(mime)
+        if not pixmaps and not video_paths:
             self._clear_external_insert_preview()
             if self._is_expanded:
                 self.auto_retract_timer.start(220)
@@ -2054,18 +2404,53 @@ class PinDrawerWindow(QWidget):
             if self.external_insert_slot is not None
             else self._calc_slot_from_pos(event.pos().x(), event.pos().y(), for_insert=True)
         )
-        self._insert_pixmaps(pixmaps, ins_slot=ins_slot, keep_open_ms=900)
+        added_any = False
+        if pixmaps:
+            n = self._insert_pixmaps(pixmaps, ins_slot=ins_slot, keep_open_ms=900)
+            if n > 0:
+                ins_slot += n
+                added_any = True
+        for vp in video_paths:
+            if self.add_video_file(vp, ins_slot=ins_slot, keep_open_ms=900):
+                ins_slot += 1
+                added_any = True
+        if not added_any:
+            self._clear_external_insert_preview()
         event.setDropAction(Qt.CopyAction)
         event.accept()
 
     def _extract_item_to_pin(self, index, gpos):
-        """从抽屉取出卡片，先确认桌面置顶贴图创建成功，再更新抽屉索引并删除原文件。"""
+        """从抽屉取出卡片，先确认桌面置顶贴图（图片或视频）创建成功，再更新抽屉索引并删除原文件。"""
         if not (0 <= index < len(self.items)):
             return False
         target_item = self.items[index]
 
         new_pin = None
-        if self.main_app and hasattr(self.main_app, "create_pinned_window"):
+        if target_item.is_video:
+            if self.main_app and hasattr(self.main_app, "create_video_pin_window"):
+                screen = QApplication.screenAt(gpos) or self._resolve_anchor_screen()
+                avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+                zoom = float(target_item.zoom_factor) if target_item.zoom_factor else 1.0
+                max_w = avail.width() * 0.65
+                max_h = avail.height() * 0.65
+                if zoom == 1.0 and (target_item.width > max_w or target_item.height > max_h):
+                    zoom = max(0.15, round(min(
+                        max_w / max(1, target_item.width),
+                        max_h / max(1, target_item.height),
+                    ), 3))
+                pw = min(1920, max(180, int(target_item.width * zoom)))
+                ph = min(1080, max(120, int(target_item.height * zoom)))
+                px = max(avail.left(), min(avail.right() + 1 - pw, gpos.x() - pw // 2))
+                py = max(avail.top(), min(avail.bottom() + 1 - ph, gpos.y() - ph // 2))
+                new_pin = self.main_app.create_video_pin_window(
+                    target_item.video_path,
+                    initial_pos=QPoint(px, py),
+                    zoom_factor=zoom,
+                    stage_copy=True,
+                )
+                if new_pin:
+                    new_pin.raise_()
+        elif self.main_app and hasattr(self.main_app, "create_pinned_window"):
             screen = QApplication.screenAt(gpos) or self._resolve_anchor_screen()
             avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
             zoom = float(target_item.zoom_factor) if target_item.zoom_factor else 1.0
@@ -2093,7 +2478,7 @@ class PinDrawerWindow(QWidget):
             self.dragging_internal_index = None
             self.is_internal_dragging = False
             self.update()
-            QMessageBox.warning(self, "取出贴图失败", "无法创建桌面贴图窗口，已保留抽屉中的原图。")
+            QMessageBox.warning(self, "取出贴图失败", "无法创建桌面贴图窗口，已保留抽屉中的原文件。")
             return False
 
         removed_item = self.items.pop(index)
@@ -2500,7 +2885,7 @@ class PinDrawerWindow(QWidget):
         super().closeEvent(event)
 
     def paste_from_clipboard(self):
-        """将剪贴板中的最新图片（截图位图或复制的图片文件）直接粘贴存入抽屉。"""
+        """将剪贴板中的最新图片或视频文件直接粘贴存入抽屉。"""
         if not self.drawer_enabled:
             return 0
         cb = QApplication.clipboard()
@@ -2508,25 +2893,32 @@ class PinDrawerWindow(QWidget):
             return 0
         mime = cb.mimeData()
         pixmaps = _extract_pixmaps_from_mimedata(mime) if mime is not None else []
-        if not pixmaps:
+        video_paths = _extract_video_paths_from_mimedata(mime) if mime is not None else []
+        if not pixmaps and not video_paths:
             cb_pix = cb.pixmap()
             if cb_pix is not None and not cb_pix.isNull():
                 pixmaps = [cb_pix]
 
-        if not pixmaps:
+        if not pixmaps and not video_paths:
             tip_pos = self.mapToGlobal(QPoint(max(24, self.width() // 2), min(self.height() - 12, self.CARD_Y + 24)))
-            QToolTip.showText(tip_pos, "📋 剪贴板暂无可粘贴的图片", None, QRect(), 1800)
+            QToolTip.showText(tip_pos, "📋 剪贴板暂无可粘贴的图片或视频", None, QRect(), 1800)
             return 0
 
         self._hide_hover_preview()
-        count = self._insert_pixmaps(pixmaps, ins_slot=len(self.items), keep_open_ms=0)
-        tip_pos = self.mapToGlobal(QPoint(max(24, self.width() // 2), min(self.height() - 12, self.CARD_Y + 24)))
-        QToolTip.showText(tip_pos, f"📥 已将 {count} 张图片粘贴进抽屉", None, QRect(), 2000)
-        return count
+        total = 0
+        if pixmaps:
+            total += self._insert_pixmaps(pixmaps, ins_slot=len(self.items), keep_open_ms=0)
+        for vp in video_paths:
+            if self.add_video_file(vp, ins_slot=len(self.items), keep_open_ms=0):
+                total += 1
+        if total > 0:
+            tip_pos = self.mapToGlobal(QPoint(max(24, self.width() // 2), min(self.height() - 12, self.CARD_Y + 24)))
+            QToolTip.showText(tip_pos, f"📥 已将 {total} 项内容粘贴进抽屉", None, QRect(), 2000)
+        return total
 
     def stitch_all_items(self, direction="vertical"):
         """将抽屉内所有图片按纵向（或横向）拼接成一张长图并生成桌面贴图 + 写入剪贴板。"""
-        valid = [it.pixmap for it in self.items if it.pixmap and not it.pixmap.isNull()]
+        valid = [it.pixmap for it in self.items if not it.is_video and it.pixmap and not it.pixmap.isNull()]
         if len(valid) < 2:
             return None
 
@@ -2637,21 +3029,30 @@ class PinDrawerWindow(QWidget):
             }
         """)
 
-        act_extract = act_copy_img = act_copy_file = act_save = act_ocr = act_del = None
+        act_extract = act_copy_img = act_copy_file = act_save = act_ocr = act_share_qr = act_del = None
         if target_idx is not None and 0 <= target_idx < len(self.items):
             item = self.items[target_idx]
-            act_extract = menu.addAction("📌 放到桌面贴图")
-            act_copy_img = menu.addAction("📋 复制原图")
-            act_copy_file = menu.addAction("📄 复制为 PNG 文件")
-            act_save = menu.addAction("💾 另存为...")
-            if self.main_app and hasattr(self.main_app, "start_quick_ocr_session"):
-                act_ocr = menu.addAction("🔤 OCR / 二维码识别")
-            act_del = menu.addAction("🗑️ 从抽屉移除")
+            if item.is_video:
+                act_extract = menu.addAction("🎬 放到桌面视频贴图")
+                act_share_qr = menu.addAction("📲 扫码传视频 (二维码)")
+                act_copy_file = menu.addAction("📄 复制为视频文件")
+                act_save = menu.addAction("💾 另存视频为...")
+                act_del = menu.addAction("🗑️ 从抽屉移除")
+            else:
+                act_extract = menu.addAction("📌 放到桌面贴图")
+                act_share_qr = menu.addAction("📲 扫码传图 (二维码)")
+                act_copy_img = menu.addAction("📋 复制原图")
+                act_copy_file = menu.addAction("📄 复制为 PNG 文件")
+                act_save = menu.addAction("💾 另存为...")
+                if self.main_app and hasattr(self.main_app, "start_quick_ocr_session"):
+                    act_ocr = menu.addAction("🔤 OCR / 二维码识别")
+                act_del = menu.addAction("🗑️ 从抽屉移除")
             menu.addSeparator()
 
         act_paste = menu.addAction("📥 粘贴剪贴板图片 (Ctrl+V)")
         act_stitch_v = act_stitch_h = act_clear_all = None
-        if len(self.items) >= 2:
+        img_count = sum(1 for it in self.items if not it.is_video)
+        if img_count >= 2:
             act_stitch_v = menu.addAction("🧩 全部纵向拼成长图")
             act_stitch_h = menu.addAction("🧩 全部横向拼成组图")
         if len(self.items) >= 1:
@@ -2668,25 +3069,50 @@ class PinDrawerWindow(QWidget):
         if chosen is None:
             return
         if target_idx is not None and 0 <= target_idx < len(self.items):
-            pix = self.items[target_idx].pixmap
+            item = self.items[target_idx]
+            pix = item.pixmap
             if chosen == act_extract:
                 self._extract_item_to_pin(target_idx, gpos)
+                return
+            elif chosen == act_share_qr:
+                cap_mod = _get_capture_module()
+                self.retract()
+                if item.is_video and cap_mod and hasattr(cap_mod, "open_video_share_qr_dialog"):
+                    QTimer.singleShot(30, lambda vp=item.video_path: cap_mod.open_video_share_qr_dialog(vp, parent=None))
+                elif (not item.is_video) and pix and not pix.isNull() and cap_mod and hasattr(cap_mod, "open_image_share_qr_dialog"):
+                    QTimer.singleShot(30, lambda p=pix: cap_mod.open_image_share_qr_dialog(p, parent=None))
                 return
             elif chosen == act_copy_img and pix and not pix.isNull():
                 QApplication.clipboard().setPixmap(pix)
                 QToolTip.showText(gpos, "📋 原图已复制到剪贴板", None, QRect(), 1800)
                 return
-            elif chosen == act_copy_file and pix and not pix.isNull():
-                if copy_pixmap_as_clipboard_file(pix):
-                    QToolTip.showText(gpos, "📄 PNG 文件已复制到剪贴板（可直接 Ctrl+V 发送/上传）", None, QRect(), 2200)
+            elif chosen == act_copy_file:
+                if item.is_video and item.video_path and os.path.isfile(item.video_path):
+                    if _set_clipboard_file_url(item.video_path):
+                        QToolTip.showText(gpos, "📄 视频文件已复制到剪贴板（可直接 Ctrl+V 发送）", None, QRect(), 2200)
+                elif pix and not pix.isNull():
+                    if copy_pixmap_as_clipboard_file(pix):
+                        QToolTip.showText(gpos, "📄 PNG 文件已复制到剪贴板（可直接 Ctrl+V 发送/上传）", None, QRect(), 2200)
                 return
-            elif chosen == act_save and pix and not pix.isNull():
-                fn, _ = QFileDialog.getSaveFileName(
-                    self, "保存抽屉图片", f"drawer_{time.strftime('%Y%m%d_%H%M%S')}.png",
-                    "PNG (*.png);;JPEG (*.jpg *.jpeg);;BMP (*.bmp)"
-                )
-                if fn:
-                    pix.save(fn)
+            elif chosen == act_save:
+                if item.is_video and item.video_path and os.path.isfile(item.video_path):
+                    ext = os.path.splitext(item.video_path)[1].lower() or ".mp4"
+                    fn, _ = QFileDialog.getSaveFileName(
+                        self, "保存抽屉视频", f"drawer_{time.strftime('%Y%m%d_%H%M%S')}{ext}",
+                        f"视频文件 (*{ext});;MP4 (*.mp4);;所有文件 (*.*)"
+                    )
+                    if fn:
+                        try:
+                            DrawerStorage._atomic_copy_file(item.video_path, fn)
+                        except Exception as e:
+                            QMessageBox.warning(self, "保存失败", f"保存视频失败：{e}")
+                elif pix and not pix.isNull():
+                    fn, _ = QFileDialog.getSaveFileName(
+                        self, "保存抽屉图片", f"drawer_{time.strftime('%Y%m%d_%H%M%S')}.png",
+                        "PNG (*.png);;JPEG (*.jpg *.jpeg);;BMP (*.bmp)"
+                    )
+                    if fn:
+                        pix.save(fn)
                 return
             elif chosen == act_ocr and pix and not pix.isNull():
                 self.retract()
@@ -2713,7 +3139,7 @@ class PinDrawerWindow(QWidget):
             self.stitch_all_items("horizontal")
         elif chosen == act_clear_all:
             reply = QMessageBox.question(
-                self, "清空抽屉", f"确定清空抽屉中的全部 {len(self.items)} 张图片吗？此操作不可撤销。",
+                self, "清空抽屉", f"确定清空抽屉中的全部 {len(self.items)} 项内容吗？此操作不可撤销。",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No
             )
             if reply == QMessageBox.Yes:
@@ -2729,10 +3155,11 @@ class PinDrawerWindow(QWidget):
                 self.update()
 
     def _trigger_internal_card_file_drag(self, card_index):
-        """将当前拖拽中的抽屉卡片切换为本地 PNG 文件拖拽，并支持拖拽途中使用右键在 PNG 与贴图间自由切换"""
+        """将当前拖拽中的抽屉卡片切换为本地文件拖拽（图片为 PNG，视频为原视频文件），并支持拖拽途中右键切回贴图"""
         if card_index is None or card_index < 0 or card_index >= len(self.items):
             return
-        pix = self.items[card_index].pixmap
+        target_item = self.items[card_index]
+        pix = target_item.pixmap
         if pix is None or pix.isNull():
             return
 
@@ -2754,6 +3181,23 @@ class PinDrawerWindow(QWidget):
 
         if self._is_expanded:
             self.retract()
+
+        if target_item.is_video and target_item.video_path and os.path.isfile(target_item.video_path):
+            vpath = target_item.video_path
+            _set_clipboard_file_url(vpath)
+            mime = QMimeData()
+            mime.setUrls([QUrl.fromLocalFile(vpath)])
+            drag = QDrag(self)
+            drag.setMimeData(mime)
+            preview = _build_file_drag_pixmap(pix)
+            drag.setPixmap(preview)
+            drag.setHotSpot(QPoint(preview.width() // 2, preview.height() // 2))
+            try:
+                drag.exec_(Qt.CopyAction, Qt.CopyAction)
+            finally:
+                self._file_drag_armed = False
+                self._suppress_next_context_menu = False
+            return
 
         outcome, _drag_res, drop_pos = "file", None, QCursor.pos()
         try:
@@ -2929,6 +3373,37 @@ class PinDrawerWindow(QWidget):
             painter.setPen(QPen(QColor(15, 23, 42, 32), 1.0))
             painter.drawRoundedRect(img_rect, 6, 6)
 
+        if it.is_video:
+            # 居中半透明播放圆标，区分视频与静态截图
+            cx = card_x + self.CARD_WIDTH / 2.0
+            cy = card_y + self.CARD_HEIGHT / 2.0
+            pr = QRectF(cx - 13, cy - 13, 26, 26)
+            pp = QPainterPath()
+            pp.addEllipse(pr)
+            painter.fillPath(pp, QBrush(QColor(15, 23, 42, 165)))
+            painter.setPen(QPen(QColor(255, 255, 255, 210), 1.1))
+            painter.drawPath(pp)
+            tri = QPainterPath()
+            tri.moveTo(cx - 3.5, cy - 5.5)
+            tri.lineTo(cx + 6.5, cy)
+            tri.lineTo(cx - 3.5, cy + 5.5)
+            tri.closeSubpath()
+            painter.fillPath(tri, QBrush(QColor(255, 255, 255, 240)))
+
+            # 右下角时长胶囊
+            dur_txt = _format_video_duration(it.duration)
+            dur_font = _drawer_ui_font(7.5, QFont.DemiBold)
+            painter.setFont(dur_font)
+            fm = painter.fontMetrics()
+            dw = max(28, fm.horizontalAdvance(dur_txt) + 10)
+            dh = 15
+            dr = QRectF(card_x + self.CARD_WIDTH - dw - 5, card_y + self.CARD_HEIGHT - dh - 5, dw, dh)
+            dp = QPainterPath()
+            dp.addRoundedRect(dr, 5, 5)
+            painter.fillPath(dp, QBrush(QColor(15, 23, 42, 195)))
+            painter.setPen(QColor(255, 255, 255))
+            painter.drawText(dr, Qt.AlignCenter, dur_txt)
+
         if is_hover and not self.is_internal_dragging:
             del_rect = QRectF(card_x + self.CARD_WIDTH - 20, card_y + 4, 16, 16)
             del_path = QPainterPath()
@@ -2982,7 +3457,7 @@ class PinDrawerWindow(QWidget):
             painter.drawPath(empty_path)
             painter.setFont(_drawer_ui_font(9))
             painter.setPen(QColor(71, 85, 105))
-            painter.drawText(empty_r, Qt.AlignCenter, "将贴图或图片拖至此处收纳")
+            painter.drawText(empty_r, Qt.AlignCenter, "将贴图、图片或视频拖至此处收纳")
             return
 
         self._paint_cards(painter, left, top, right, bottom, radius)

@@ -218,7 +218,7 @@ from frosted_ui import FrostedBarWidget, FrostedTrayMenu, create_frosted_pixmap
 # ==========================================
 # 应用版本与在线更新
 # ==========================================
-APP_VERSION = "1.6.4"
+APP_VERSION = "1.6.5"
 GITHUB_REPO = "johnwyatt041-commits/Capturer"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -776,8 +776,7 @@ def _default_settings_dict():
         "save_format": "png",
         "save_quality": 95,
         "show_mode_hints": True,
-        "share_server_url": "",
-        "share_server_token": "",
+        "drawer_video_max_mb": 100,
         "auto_check_update": True,
         "last_update_check": 0,
         "skipped_version": "",
@@ -4812,31 +4811,60 @@ def open_text_qr_dialog(text, parent=None, main_app_ref=None):
 
 
 # ==========================================
-# 图片扫码传输（局域网直连 + 个人服务器中转双模式）
+# 图片 / 视频局域网扫码传输（含电脑移动热点直连）
 # ==========================================
-def _ipv4_priority_key(ip: str):
-    """优先把真实局域网 IP（192.168.* / 10.*）排前面，把 VPN/虚拟网卡/链路本地排后面。"""
+_MEDIA_MIME_BY_EXT = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+}
+
+
+def _guess_media_mime_and_kind(filename: str, fallback_kind: str = "image"):
+    ext = os.path.splitext(str(filename or ""))[1].lower()
+    mime = _MEDIA_MIME_BY_EXT.get(ext)
+    if mime:
+        kind = "video" if mime.startswith("video/") else "image"
+        return mime, kind
+    if fallback_kind == "video":
+        return "video/mp4", "video"
+    return "image/png", "image"
+
+
+def _ipv4_priority_key(ip: str, prefer_hotspot: bool = False):
+    """优先把真实局域网 IP（192.168.* / 10.*）排前面；开启电脑热点时置顶 192.168.137.*。"""
+    if prefer_hotspot and ip.startswith("192.168.137."):
+        return (-1 if ip == "192.168.137.1" else 0, ip)
     if ip.startswith("192.168."):
-        return (0, ip)
-    if ip.startswith("10."):
         return (1, ip)
+    if ip.startswith("10."):
+        return (2, ip)
     if ip.startswith("172."):
         parts = ip.split(".")
         try:
             second = int(parts[1])
             if 16 <= second <= 31:
-                return (2, ip)
+                return (3, ip)
         except Exception:
             pass
     if ip.startswith(("100.", "198.18.", "198.19.")):
-        return (4, ip)
-    if ip.startswith("169.254."):
         return (5, ip)
-    return (3, ip)
+    if ip.startswith("169.254."):
+        return (6, ip)
+    return (4, ip)
 
 
-def detect_lan_ipv4_candidates():
-    """探测本机可用的非回环 IPv4 地址列表（按真实局域网优先级排序）。"""
+def detect_lan_ipv4_candidates(prefer_hotspot: bool = False):
+    """探测本机可用的非回环 IPv4 地址列表（按真实局域网优先级排序；热点模式下置顶热点网关）。"""
     found = []
     primary = ""
     try:
@@ -4859,11 +4887,177 @@ def detect_lan_ipv4_candidates():
         pass
     if not found:
         return ["127.0.0.1"]
-    # 若默认出口不是虚拟/VPN 地址则置顶，其余按局域网优先级排
+    if prefer_hotspot:
+        return sorted(found, key=lambda ip: _ipv4_priority_key(ip, prefer_hotspot=True))
     rest = sorted([ip for ip in found if ip != primary], key=_ipv4_priority_key)
-    if primary and _ipv4_priority_key(primary)[0] <= 2:
+    if primary and _ipv4_priority_key(primary)[0] <= 3:
         return [primary] + rest
     return sorted(found, key=_ipv4_priority_key)
+
+
+def _escape_wifi_qr_field(val: str) -> str:
+    """按标准 Wi-Fi 二维码规范转义特殊字符（\\ ; , : "）。"""
+    out = []
+    for ch in str(val or ""):
+        if ch in ('\\', ';', ',', ':', '"'):
+            out.append('\\' + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def format_wifi_qr_payload(ssid: str, passphrase: str = "", auth: str = "WPA") -> str:
+    """生成标准 Wi-Fi 连接二维码文本（iPhone 相机与安卓相机扫码即可一键加入）。"""
+    clean_ssid = str(ssid or "").strip()
+    if not clean_ssid:
+        return ""
+    clean_pass = str(passphrase or "")
+    esc_ssid = _escape_wifi_qr_field(clean_ssid)
+    if not clean_pass:
+        return f"WIFI:T:nopass;S:{esc_ssid};;"
+    esc_pass = _escape_wifi_qr_field(clean_pass)
+    auth_mode = str(auth or "WPA").strip().upper() or "WPA"
+    return f"WIFI:T:{auth_mode};S:{esc_ssid};P:{esc_pass};;"
+
+
+def _run_windows_hotspot_ps(action: str, timeout: float = 18.0) -> dict:
+    """通过 Windows 原生 WinRT NetworkOperatorTetheringManager 查询或开关移动热点（无需管理员权限）。"""
+    if sys.platform != "win32":
+        return {"supported": False, "on": False, "ssid": "", "passphrase": "", "reason": "仅支持 Windows 系统"}
+    ps_script = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$action = $env:CAPTURE_HOTSPOT_ACTION
+$res = @{ supported = $false; on = $false; ssid = ''; passphrase = ''; reason = '' }
+try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
+    $netInfo = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
+    $tethType = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+    $profiles = New-Object System.Collections.ArrayList
+    $inet = $netInfo::GetInternetConnectionProfile()
+    if ($inet) { [void]$profiles.Add($inet) }
+    foreach ($p in $netInfo::GetConnectionProfiles()) {
+        if ($p -and -not $profiles.Contains($p)) { [void]$profiles.Add($p) }
+    }
+    $mgr = $null
+    foreach ($p in $profiles) {
+        try {
+            $m = $tethType::CreateFromConnectionProfile($p)
+            if ($m) { $mgr = $m; break }
+        } catch {}
+    }
+    if (-not $mgr) {
+        $res.reason = '未检测到可用的无线网卡，当前电脑无法开启移动热点'
+        Write-Output ($res | ConvertTo-Json -Compress)
+        exit 0
+    }
+    $res.supported = $true
+    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+    function Await-WinRtOp($op, $resultType) {
+        $task = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
+        $task.Wait(15000) | Out-Null
+        return $task.Result
+    }
+    $opResType = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+    if ($action -eq 'start' -and $mgr.TetheringOperationalState.ToString() -ne 'On') {
+        $r = Await-WinRtOp ($mgr.StartTetheringAsync()) $opResType
+        if ($r.Status.ToString() -ne 'Success') {
+            $res.reason = ('开启移动热点失败：' + $r.Status.ToString())
+        }
+    } elseif ($action -eq 'stop' -and $mgr.TetheringOperationalState.ToString() -ne 'Off') {
+        $r = Await-WinRtOp ($mgr.StopTetheringAsync()) $opResType
+        if ($r.Status.ToString() -ne 'Success') {
+            $res.reason = ('关闭移动热点失败：' + $r.Status.ToString())
+        }
+    }
+    $cfg = $mgr.GetCurrentAccessPointConfiguration()
+    $stateStr = $mgr.TetheringOperationalState.ToString()
+    $res.on = ($stateStr -eq 'On')
+    $res.ssid = [string]($cfg.Ssid)
+    $res.passphrase = [string]($cfg.Passphrase)
+} catch {
+    $msg = $_.Exception.Message
+    if ($msg -match '0x80070490|Element not found') {
+        $res.reason = '未检测到可用的无线网卡，当前电脑无法开启移动热点'
+    } else {
+        $res.reason = $msg
+    }
+}
+Write-Output ($res | ConvertTo-Json -Compress)
+"""
+    env = os.environ.copy()
+    env["CAPTURE_HOTSPOT_ACTION"] = str(action or "status")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            creationflags=flags,
+            timeout=timeout,
+        )
+        raw = (proc.stdout or "").strip()
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if lines:
+            parsed = json.loads(lines[-1])
+            if isinstance(parsed, dict):
+                return {
+                    "supported": bool(parsed.get("supported", False)),
+                    "on": bool(parsed.get("on", False)),
+                    "ssid": str(parsed.get("ssid") or ""),
+                    "passphrase": str(parsed.get("passphrase") or ""),
+                    "reason": str(parsed.get("reason") or ""),
+                }
+        err_txt = (proc.stderr or "").strip()
+        return {"supported": False, "on": False, "ssid": "", "passphrase": "", "reason": err_txt or "查询热点状态失败"}
+    except subprocess.TimeoutExpired:
+        return {"supported": False, "on": False, "ssid": "", "passphrase": "", "reason": "操作电脑热点超时，请重试或打开系统热点设置"}
+    except Exception as e:
+        return {"supported": False, "on": False, "ssid": "", "passphrase": "", "reason": str(e)}
+
+
+def query_windows_hotspot_status() -> dict:
+    return _run_windows_hotspot_ps("status", timeout=10.0)
+
+
+def set_windows_hotspot_enabled(enable: bool) -> dict:
+    return _run_windows_hotspot_ps("start" if enable else "stop", timeout=20.0)
+
+
+def _parse_http_range_header(range_header: str, total_size: int):
+    """解析单个 HTTP Range 字节区间，返回 (start, end) 或 None（无效/越界）。"""
+    if not range_header or total_size <= 0:
+        return None
+    hdr = str(range_header).strip()
+    if not hdr.lower().startswith("bytes="):
+        return None
+    spec = hdr[6:].split(",", 1)[0].strip()
+    if "-" not in spec:
+        return None
+    start_s, end_s = spec.split("-", 1)
+    start_s, end_s = start_s.strip(), end_s.strip()
+    try:
+        if start_s == "":
+            # 后缀范围 bytes=-N
+            suffix = int(end_s)
+            if suffix <= 0:
+                return None
+            start = max(0, total_size - suffix)
+            end = total_size - 1
+            return (start, end)
+        start = int(start_s)
+        end = int(end_s) if end_s else (total_size - 1)
+    except ValueError:
+        return None
+    if start < 0 or start >= total_size or end < start:
+        return None
+    end = min(end, total_size - 1)
+    return (start, end)
 
 
 def _pixmap_to_png_bytes(pixmap: QPixmap) -> bytes:
@@ -4878,44 +5072,74 @@ def _pixmap_to_png_bytes(pixmap: QPixmap) -> bytes:
     return data
 
 
-def _render_lan_preview_html(img_href: str, dl_href: str, size_bytes: int) -> bytes:
-    size_kb = max(1, int(round(size_bytes / 1024.0)))
-    size_txt = f"{size_kb / 1024.0:.2f} MB" if size_kb >= 1024 else f"{size_kb} KB"
-    safe_img = html.escape(img_href, quote=True)
+def _format_size_human(size_bytes: int) -> str:
+    if size_bytes >= 1024 * 1024:
+        return f"{size_bytes / (1024.0 * 1024.0):.2f} MB"
+    kb = max(1, int(round(size_bytes / 1024.0)))
+    return f"{kb} KB"
+
+
+def _render_lan_preview_html(media_href: str, dl_href: str, size_bytes: int, media_kind: str = "image") -> bytes:
+    size_txt = _format_size_human(size_bytes)
+    safe_media = html.escape(media_href, quote=True)
     safe_dl = html.escape(dl_href, quote=True)
+    is_video = (media_kind == "video")
+    title = "Capture 局域网收视频" if is_video else "Capture 局域网收图"
+    btn_txt = f"下载视频 ({size_txt})" if is_video else f"保存原图 ({size_txt})"
+    if is_video:
+        media_el = f'<video controls playsinline preload="metadata" src="{safe_media}"></video>'
+        meta_txt = "局域网直连传输 · iPhone 点击「下载视频」→ 下载项 → 分享 → 存储视频 · 关窗即停服"
+    else:
+        media_el = f'<img src="{safe_media}" alt="Capture Image">'
+        meta_txt = "局域网直连传输 · 微信内可长按上方图片保存 · 关闭电脑弹窗即停服"
     doc = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=4">
 <meta name="robots" content="noindex,nofollow">
-<title>Capture 局域网收图</title>
+<title>{title}</title>
 <style>
   body{{margin:0;background:#f3f3f3;color:#1b1b1b;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;display:flex;flex-direction:column;align-items:center;padding:16px 14px 28px;box-sizing:border-box;}}
   .card{{width:100%;max-width:720px;background:#fff;border:1px solid #e5e5e5;border-radius:10px;padding:12px;box-sizing:border-box;text-align:center;}}
-  img{{max-width:100%;height:auto;border-radius:6px;display:block;margin:0 auto;}}
+  img,video{{max-width:100%;max-height:70vh;height:auto;border-radius:6px;display:block;margin:0 auto;background:#111;}}
+  img{{background:transparent;}}
   .bar{{display:flex;gap:10px;justify-content:center;align-items:center;margin-top:14px;}}
   a.btn{{background:#005fb8;color:#fff;text-decoration:none;padding:10px 20px;border-radius:6px;font-size:15px;font-weight:600;}}
-  .meta{{margin-top:10px;color:#5c5c5c;font-size:13px;}}
+  .meta{{margin-top:10px;color:#5c5c5c;font-size:13px;line-height:1.5;}}
 </style>
 </head>
 <body>
   <div class="card">
-    <img src="{safe_img}" alt="Capture Image">
-    <div class="bar"><a class="btn" href="{safe_dl}" download>保存原图 ({size_txt})</a></div>
-    <div class="meta">局域网直连传输 · 微信内可长按上方图片保存 · 关闭电脑弹窗即停服</div>
+    {media_el}
+    <div class="bar"><a class="btn" href="{safe_dl}" download>{btn_txt}</a></div>
+    <div class="meta">{meta_txt}</div>
   </div>
 </body>
 </html>"""
     return doc.encode("utf-8")
 
 
-class LanImageShareServer:
-    """极简纯内存局域网临时 HTTP 传图服务，使用随机端口与一次性路径 Token，关闭即释放。"""
+class LanMediaShareServer:
+    """局域网临时 HTTP 媒体直传服务：图片纯内存、视频 64KB 分块流式读取并支持 HTTP Range (206)，关闭即停服。"""
 
-    def __init__(self, png_bytes: bytes, filename: str = "capture.png", bind_host: str = "0.0.0.0"):
-        self.png_bytes = bytes(png_bytes or b"")
-        self.filename = (filename or "capture.png").replace('"', "")
+    CHUNK_SIZE = 65536
+
+    def __init__(self, raw_bytes: bytes = None, file_path: str = None, filename: str = None,
+                 media_kind: str = None, content_type: str = None, bind_host: str = "0.0.0.0"):
+        self.raw_bytes = bytes(raw_bytes) if raw_bytes is not None else None
+        self.file_path = os.path.abspath(file_path) if file_path else ""
+        if self.raw_bytes is None and self.file_path and os.path.isfile(self.file_path):
+            self.total_size = int(os.path.getsize(self.file_path))
+        elif self.raw_bytes is not None:
+            self.total_size = len(self.raw_bytes)
+        else:
+            self.total_size = 0
+        default_name = os.path.basename(self.file_path) if self.file_path else "capture.png"
+        self.filename = (filename or default_name or "capture.png").replace('"', "")
+        guessed_mime, guessed_kind = _guess_media_mime_and_kind(self.filename, fallback_kind=media_kind or "image")
+        self.content_type = content_type or guessed_mime
+        self.media_kind = media_kind or guessed_kind
         self.bind_host = bind_host
         self.token = secrets.token_urlsafe(16)
         self._httpd = None
@@ -4925,11 +5149,18 @@ class LanImageShareServer:
     def start(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        raw_data = self.png_bytes
+        raw_data = self.raw_bytes
+        file_path = self.file_path
+        total_size = self.total_size
         expected_tok = self.token
         fname = self.filename
+        ctype = self.content_type
+        mkind = self.media_kind
+        chunk_sz = self.CHUNK_SIZE
 
         class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, fmt, *args):
                 pass
 
@@ -4938,52 +5169,119 @@ class LanImageShareServer:
                 self.send_header("Pragma", "no-cache")
                 self.send_header("X-Robots-Tag", "noindex, nofollow")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Connection", "close")
+
+            def _stream_slice(self, start: int, end: int):
+                remaining = end - start + 1
+                try:
+                    if raw_data is not None:
+                        self.wfile.write(raw_data[start:end + 1])
+                        return
+                    with open(file_path, "rb") as f:
+                        f.seek(start)
+                        while remaining > 0:
+                            buf = f.read(min(chunk_sz, remaining))
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                            remaining -= len(buf)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+
+            def _serve_media(self, head_only: bool):
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                is_download = (qs.get("download") == ["1"])
+                if raw_data is None and (not file_path or not os.path.isfile(file_path)):
+                    self.send_response(404)
+                    self._sec_headers()
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                range_hdr = self.headers.get("Range")
+                if range_hdr and total_size > 0:
+                    parsed_range = _parse_http_range_header(range_hdr, total_size)
+                    if parsed_range is None:
+                        self.send_response(416)
+                        self._sec_headers()
+                        self.send_header("Content-Range", f"bytes */{total_size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    start, end = parsed_range
+                    length = end - start + 1
+                    self.send_response(206)
+                    self._sec_headers()
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
+                    self.send_header("Content-Length", str(length))
+                    if is_download:
+                        self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.end_headers()
+                    if not head_only:
+                        self._stream_slice(start, end)
+                    return
+
+                self.send_response(200)
+                self._sec_headers()
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(total_size))
+                if is_download:
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.end_headers()
+                if not head_only and total_size > 0:
+                    self._stream_slice(0, total_size - 1)
 
             def do_HEAD(self):
                 parsed = urllib.parse.urlparse(self.path)
                 if parsed.path == f"/i/{expected_tok}":
-                    self.send_response(200)
-                    self._sec_headers()
-                    self.send_header("Content-Type", "image/png")
-                    self.send_header("Content-Length", str(len(raw_data)))
-                    self.end_headers()
+                    self._serve_media(head_only=True)
                 elif parsed.path == f"/v/{expected_tok}":
-                    self.send_response(200)
-                    self._sec_headers()
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.end_headers()
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-            def do_GET(self):
-                parsed = urllib.parse.urlparse(self.path)
-                if parsed.path == f"/v/{expected_tok}":
                     page = _render_lan_preview_html(
-                        img_href=f"/i/{expected_tok}",
+                        media_href=f"/i/{expected_tok}",
                         dl_href=f"/i/{expected_tok}?download=1",
-                        size_bytes=len(raw_data),
+                        size_bytes=total_size,
+                        media_kind=mkind,
                     )
                     self.send_response(200)
                     self._sec_headers()
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(page)))
                     self.end_headers()
-                    self.wfile.write(page)
-                    return
-                if parsed.path == f"/i/{expected_tok}":
-                    qs = urllib.parse.parse_qs(parsed.query)
+                else:
+                    self.send_response(404)
+                    self._sec_headers()
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == f"/v/{expected_tok}":
+                    page = _render_lan_preview_html(
+                        media_href=f"/i/{expected_tok}",
+                        dl_href=f"/i/{expected_tok}?download=1",
+                        size_bytes=total_size,
+                        media_kind=mkind,
+                    )
                     self.send_response(200)
                     self._sec_headers()
-                    self.send_header("Content-Type", "image/png")
-                    self.send_header("Content-Length", str(len(raw_data)))
-                    if qs.get("download") == ["1"]:
-                        self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(page)))
                     self.end_headers()
-                    self.wfile.write(raw_data)
+                    try:
+                        self.wfile.write(page)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        pass
+                    return
+                if parsed.path == f"/i/{expected_tok}":
+                    self._serve_media(head_only=False)
                     return
                 self.send_response(404)
                 self._sec_headers()
+                self.send_header("Content-Length", "0")
                 self.end_headers()
 
         self._httpd = ThreadingHTTPServer((self.bind_host, 0), _Handler)
@@ -5013,145 +5311,86 @@ class LanImageShareServer:
         self._thread = None
 
 
-def upload_image_to_share_server(png_bytes: bytes, server_url: str, upload_token: str,
-                                 filename: str = "capture.png", timeout: float = 20.0):
-    """上传图片至用户自建中转服务器（严格校验 HTTPS/本机白名单 + Bearer Token 鉴权）。"""
-    ok_u, clean_url = validate_custom_api_url(server_url)
-    if not ok_u:
-        raise ValueError(clean_url)
-    tok = str(upload_token or "").strip()
-    if not tok:
-        raise ValueError("请先在「系统设置 → 通用与保存」中填写中转服务器上传密钥 (Token)。")
-    if not png_bytes:
-        raise ValueError("图片数据为空。")
-    endpoint = clean_url.rstrip("/") + "/upload"
-    req = urllib.request.Request(
-        endpoint,
-        data=png_bytes,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {tok}",
-            "Content-Type": "image/png",
-            "X-Filename": os.path.basename(filename or "capture.png"),
-            "User-Agent": f"Capture/{APP_VERSION}",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        if e.code == 401:
-            raise RuntimeError("上传密钥 (Token) 无效，请检查设置中的密钥是否与服务器一致 (HTTP 401)。")
-        if e.code == 413:
-            raise RuntimeError("图片体积超过服务器限制 (HTTP 413)。")
-        raise RuntimeError(f"服务器返回错误 HTTP {e.code}")
-    except Exception as e:
-        raise RuntimeError(f"连接中转服务器失败：{e}")
+class LanImageShareServer(LanMediaShareServer):
+    """兼容别名：纯内存 PNG 局域网传图服务。"""
 
-    share_url = str(body.get("url") or "").strip()
-    share_token = str(body.get("token") or "").strip()
-    if not share_url or not share_token:
-        raise RuntimeError("服务器返回格式异常（缺少 url 或 token）。")
-    return {
-        "url": share_url,
-        "token": share_token,
-        "expires_in": int(body.get("expires_in") or 300),
-        "post_access_ttl": int(body.get("post_access_ttl") or 60),
-    }
+    def __init__(self, png_bytes: bytes, filename: str = "capture.png", bind_host: str = "0.0.0.0"):
+        super().__init__(raw_bytes=png_bytes, filename=filename, media_kind="image", content_type="image/png", bind_host=bind_host)
 
 
-def delete_from_share_server(server_url: str, share_token: str, upload_token: str, timeout: float = 5.0) -> bool:
-    """通知自建中转服务器立即从内存销毁指定图片。"""
-    ok_u, clean_url = validate_custom_api_url(server_url)
-    if not ok_u or not share_token or not upload_token:
-        return False
-    endpoint = clean_url.rstrip("/") + f"/i/{urllib.parse.quote(str(share_token), safe='')}"
-    req = urllib.request.Request(
-        endpoint,
-        method="DELETE",
-        headers={
-            "Authorization": f"Bearer {str(upload_token).strip()}",
-            "User-Agent": f"Capture/{APP_VERSION}",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return 200 <= resp.status < 300
-    except Exception:
-        return False
+class _HotspotOpWorker(QThread):
+    finished_info = pyqtSignal(dict)
 
-
-class _ShareUploadWorker(QThread):
-    succeeded = pyqtSignal(dict)
-    failed = pyqtSignal(str)
-
-    def __init__(self, png_bytes, server_url, upload_token, filename, parent=None):
+    def __init__(self, action: str, parent=None):
         super().__init__(parent)
-        self._png = png_bytes
-        self._url = server_url
-        self._tok = upload_token
-        self._fn = filename
+        self._action = action
 
     def run(self):
-        try:
-            res = upload_image_to_share_server(self._png, self._url, self._tok, filename=self._fn)
-            self.succeeded.emit(res)
-        except Exception as e:
-            self.failed.emit(str(e))
+        if self._action == "start":
+            info = set_windows_hotspot_enabled(True)
+        elif self._action == "stop":
+            info = set_windows_hotspot_enabled(False)
+        else:
+            info = query_windows_hotspot_status()
+        self.finished_info.emit(info)
 
 
 class ImageShareQrDialog(QDialog):
-    """WinUI 3 / Fluent 2 双模式扫码传图弹窗：默认局域网直连（零上传），可选个人服务器跨网中转（阅后即焚）。"""
+    """WinUI 3 / Fluent 2 局域网扫码传输弹窗（支持图片与视频流式传输，并内置默认折叠的电脑热点直连面板）。"""
 
-    def __init__(self, pixmap: QPixmap, parent=None):
+    def __init__(self, pixmap: QPixmap = None, parent=None, video_path: str = None):
         super().__init__(parent)
-        self._png_bytes = _pixmap_to_png_bytes(pixmap)
+        self._video_path = os.path.abspath(video_path) if video_path else ""
+        self._is_video = bool(self._video_path)
+        self._png_bytes = b"" if self._is_video else _pixmap_to_png_bytes(pixmap)
         self._img_w = pixmap.width() if (pixmap and not pixmap.isNull()) else 0
         self._img_h = pixmap.height() if (pixmap and not pixmap.isNull()) else 0
-        self._filename = f"Capture_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        if self._is_video:
+            self._filename = os.path.basename(self._video_path) or f"Capture_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
+            self._file_size = int(os.path.getsize(self._video_path)) if os.path.isfile(self._video_path) else 0
+        else:
+            self._filename = f"Capture_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+            self._file_size = len(self._png_bytes)
+
         self._lan_server = None
         self._lan_ips = detect_lan_ipv4_candidates()
         self._current_url = ""
         self._qr_pixmap = None
-        self._remote_token = ""
-        self._remote_server_url = ""
-        self._remote_upload_token = ""
-        self._upload_worker = None
+        self._hotspot_expanded = False
+        self._hotspot_queried = False
+        self._hotspot_info = {"supported": False, "on": False, "ssid": "", "passphrase": "", "reason": ""}
+        self._hotspot_pass_visible = False
+        self._hotspot_worker = None
         self._cleaned_up = False
 
-        self.setWindowTitle("扫码传图 - Capture")
+        self.setWindowTitle("扫码传视频 - Capture" if self._is_video else "扫码传图 - Capture")
         self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
-        self.resize(410, 520)
-        self.setMinimumSize(380, 480)
+        self.resize(410, 470)
+        self.setMinimumWidth(385)
         self.setStyleSheet(f"""
             QDialog {{
                 background: #F3F3F3;
                 color: #1B1B1B;
                 font-family: {CODEX_FONT_FAMILY};
             }}
-            QFrame#shareCard {{
+            QFrame#shareCard, QFrame#hotspotCard {{
                 background: #FFFFFF;
                 border: 1px solid #E5E5E5;
                 border-radius: 8px;
             }}
-            QPushButton#modeTab {{
+            QPushButton#hotspotExpander {{
                 background: #FFFFFF;
                 color: #1B1B1B;
                 border: 1px solid #E5E5E5;
-                border-bottom: 1px solid #C5C5C5;
-                border-radius: 4px;
-                height: 32px;
+                border-radius: 6px;
+                text-align: left;
+                padding: 7px 12px;
                 font-size: 12.5px;
-                padding: 0 10px;
+                font-weight: 500;
             }}
-            QPushButton#modeTab:hover {{ background: #F6F6F6; }}
-            QPushButton#modeTab:checked {{
-                background: #005FB8;
-                color: #FFFFFF;
-                border: 1px solid #005FB8;
-                border-bottom: 1px solid #003E73;
-                font-weight: 600;
+            QPushButton#hotspotExpander:hover {{
+                background: #F6F6F6;
             }}
             QPushButton#sharePrimary {{
                 background: #005FB8;
@@ -5178,17 +5417,18 @@ class ImageShareQrDialog(QDialog):
             }}
             QPushButton#shareSecondary:hover {{ background: #F6F6F6; }}
             QPushButton#shareSecondary:disabled {{ color: #A0A0A0; background: #F9F9F9; }}
-            QPushButton#shareDanger {{
+            QPushButton#shareSmallBtn {{
                 background: #FFFFFF;
-                color: #C42B1C;
+                color: #1B1B1B;
                 border: 1px solid #E5E5E5;
                 border-bottom: 1px solid #C5C5C5;
                 border-radius: 4px;
-                height: 32px;
-                padding: 0 12px;
-                font-size: 12.5px;
+                height: 28px;
+                padding: 0 10px;
+                font-size: 12px;
             }}
-            QPushButton#shareDanger:hover {{ background: #FDE7E9; border-color: #F1BCB9; }}
+            QPushButton#shareSmallBtn:hover {{ background: #F6F6F6; }}
+            QPushButton#shareSmallBtn:disabled {{ color: #A0A0A0; background: #F9F9F9; }}
             QComboBox {{
                 background: #FFFFFF;
                 color: #1B1B1B;
@@ -5225,27 +5465,7 @@ class ImageShareQrDialog(QDialog):
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
 
-        # 顶部双模式切换
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(8)
-        self.btn_mode_lan = QPushButton("局域网扫码（同 Wi-Fi）")
-        self.btn_mode_lan.setObjectName("modeTab")
-        self.btn_mode_lan.setCheckable(True)
-        self.btn_mode_lan.setChecked(True)
-        self.btn_mode_lan.setCursor(Qt.PointingHandCursor)
-        self.btn_mode_lan.clicked.connect(lambda: self._switch_mode("lan"))
-
-        self.btn_mode_relay = QPushButton("我的服务器（跨网络）")
-        self.btn_mode_relay.setObjectName("modeTab")
-        self.btn_mode_relay.setCheckable(True)
-        self.btn_mode_relay.setCursor(Qt.PointingHandCursor)
-        self.btn_mode_relay.clicked.connect(lambda: self._switch_mode("relay"))
-
-        mode_row.addWidget(self.btn_mode_lan, 1)
-        mode_row.addWidget(self.btn_mode_relay, 1)
-        lay.addLayout(mode_row)
-
-        # 二维码主卡片
+        # 1. 下载二维码主卡片
         card = QFrame()
         card.setObjectName("shareCard")
         card_lay = QVBoxLayout(card)
@@ -5254,7 +5474,7 @@ class ImageShareQrDialog(QDialog):
 
         self.qr_label = QLabel()
         self.qr_label.setAlignment(Qt.AlignCenter)
-        self.qr_label.setFixedHeight(256)
+        self.qr_label.setFixedHeight(252)
         self.qr_label.setWordWrap(True)
         self.qr_label.setStyleSheet("QLabel { background: transparent; color: #5C5C5C; font-size: 12.5px; }")
         card_lay.addWidget(self.qr_label)
@@ -5266,7 +5486,7 @@ class ImageShareQrDialog(QDialog):
         card_lay.addWidget(self.status_label)
         lay.addWidget(card)
 
-        # 局域网 IP 选择行
+        # 2. 局域网 IP 选择行
         self.lan_bar = QWidget()
         lan_lay = QHBoxLayout(self.lan_bar)
         lan_lay.setContentsMargins(0, 0, 0, 0)
@@ -5274,33 +5494,93 @@ class ImageShareQrDialog(QDialog):
         lbl_ip = QLabel("本机局域网 IP")
         lbl_ip.setStyleSheet("color: #5C5C5C; font-size: 12px;")
         self.combo_ip = CodexComboBox()
-        for ip in self._lan_ips:
-            self.combo_ip.addItem(ip, ip)
+        self._populate_ip_combo(self._lan_ips)
         self.combo_ip.currentIndexChanged.connect(self._refresh_lan_qr)
+        self.btn_refresh_ip = QPushButton("刷新")
+        self.btn_refresh_ip.setObjectName("shareSmallBtn")
+        self.btn_refresh_ip.setCursor(Qt.PointingHandCursor)
+        self.btn_refresh_ip.clicked.connect(lambda: self._reload_lan_ips(prefer_hotspot=bool(self._hotspot_info.get("on"))))
         lan_lay.addWidget(lbl_ip)
         lan_lay.addWidget(self.combo_ip, 1)
+        lan_lay.addWidget(self.btn_refresh_ip)
         lay.addWidget(self.lan_bar)
 
-        # 个人服务器控制行
-        self.relay_bar = QWidget()
-        relay_lay = QHBoxLayout(self.relay_bar)
-        relay_lay.setContentsMargins(0, 0, 0, 0)
-        relay_lay.setSpacing(8)
-        self.btn_upload_relay = QPushButton("上传并生成跨网二维码")
-        self.btn_upload_relay.setObjectName("sharePrimary")
-        self.btn_upload_relay.setCursor(Qt.PointingHandCursor)
-        self.btn_upload_relay.clicked.connect(self._start_relay_upload)
-        self.btn_destroy_relay = QPushButton("立即销毁")
-        self.btn_destroy_relay.setObjectName("shareDanger")
-        self.btn_destroy_relay.setCursor(Qt.PointingHandCursor)
-        self.btn_destroy_relay.setVisible(False)
-        self.btn_destroy_relay.clicked.connect(self._destroy_remote_now)
-        relay_lay.addWidget(self.btn_upload_relay, 1)
-        relay_lay.addWidget(self.btn_destroy_relay)
-        self.relay_bar.hide()
-        lay.addWidget(self.relay_bar)
+        # 3. 电脑热点折叠区（默认折叠，非同一 Wi-Fi 时按需展开）
+        self.btn_hotspot_expander = QPushButton("▸  不在同一 Wi-Fi？开启电脑热点直连")
+        self.btn_hotspot_expander.setObjectName("hotspotExpander")
+        self.btn_hotspot_expander.setCursor(Qt.PointingHandCursor)
+        self.btn_hotspot_expander.clicked.connect(self._toggle_hotspot_section)
+        lay.addWidget(self.btn_hotspot_expander)
 
-        # 底部操作行
+        self.hotspot_panel = QFrame()
+        self.hotspot_panel.setObjectName("hotspotCard")
+        hs_lay = QVBoxLayout(self.hotspot_panel)
+        hs_lay.setContentsMargins(12, 10, 12, 10)
+        hs_lay.setSpacing(8)
+
+        hs_top = QHBoxLayout()
+        hs_top.setSpacing(8)
+        self.hotspot_status_lbl = QLabel("正在检测电脑热点状态...")
+        self.hotspot_status_lbl.setWordWrap(True)
+        self.hotspot_status_lbl.setStyleSheet("color: #5C5C5C; font-size: 12px; background: transparent;")
+        hs_top.addWidget(self.hotspot_status_lbl, 1)
+
+        self.btn_hotspot_toggle = QPushButton("开启热点")
+        self.btn_hotspot_toggle.setObjectName("sharePrimary")
+        self.btn_hotspot_toggle.setFixedHeight(28)
+        self.btn_hotspot_toggle.setCursor(Qt.PointingHandCursor)
+        self.btn_hotspot_toggle.setEnabled(False)
+        self.btn_hotspot_toggle.clicked.connect(self._on_hotspot_toggle_clicked)
+        hs_top.addWidget(self.btn_hotspot_toggle)
+
+        self.btn_hotspot_sys = QPushButton("系统设置")
+        self.btn_hotspot_sys.setObjectName("shareSmallBtn")
+        self.btn_hotspot_sys.setCursor(Qt.PointingHandCursor)
+        self.btn_hotspot_sys.clicked.connect(self._open_windows_hotspot_settings)
+        hs_top.addWidget(self.btn_hotspot_sys)
+        hs_lay.addLayout(hs_top)
+
+        # 热点 Wi-Fi 二维码区（仅热点开启后显示）
+        self.hotspot_qr_wrap = QWidget()
+        hs_qr_row = QHBoxLayout(self.hotspot_qr_wrap)
+        hs_qr_row.setContentsMargins(0, 4, 0, 0)
+        hs_qr_row.setSpacing(12)
+
+        self.hotspot_qr_label = QLabel()
+        self.hotspot_qr_label.setFixedSize(132, 132)
+        self.hotspot_qr_label.setAlignment(Qt.AlignCenter)
+        self.hotspot_qr_label.setStyleSheet("QLabel { background: #FFFFFF; border: 1px solid #EFEFEF; border-radius: 6px; }")
+        hs_qr_row.addWidget(self.hotspot_qr_label)
+
+        hs_meta = QVBoxLayout()
+        hs_meta.setSpacing(4)
+        self.hotspot_ssid_lbl = QLabel("")
+        self.hotspot_ssid_lbl.setStyleSheet("color: #1B1B1B; font-size: 12.5px; font-weight: 600; background: transparent;")
+        self.hotspot_ssid_lbl.setWordWrap(True)
+        self.hotspot_pass_lbl = QLabel("")
+        self.hotspot_pass_lbl.setStyleSheet("color: #5C5C5C; font-size: 12px; background: transparent;")
+        self.hotspot_pass_lbl.setWordWrap(True)
+        self.btn_show_hs_pass = QPushButton("显示密码")
+        self.btn_show_hs_pass.setObjectName("shareSmallBtn")
+        self.btn_show_hs_pass.setFixedWidth(80)
+        self.btn_show_hs_pass.setCursor(Qt.PointingHandCursor)
+        self.btn_show_hs_pass.clicked.connect(self._toggle_hotspot_pass_visibility)
+        hs_tip = QLabel("手机相机扫码连入热点后，再扫上方码即可满速下载")
+        hs_tip.setWordWrap(True)
+        hs_tip.setStyleSheet("color: #5C5C5C; font-size: 11px; background: transparent;")
+        hs_meta.addWidget(self.hotspot_ssid_lbl)
+        hs_meta.addWidget(self.hotspot_pass_lbl)
+        hs_meta.addWidget(self.btn_show_hs_pass)
+        hs_meta.addWidget(hs_tip)
+        hs_meta.addStretch(1)
+        hs_qr_row.addLayout(hs_meta, 1)
+
+        self.hotspot_qr_wrap.hide()
+        hs_lay.addWidget(self.hotspot_qr_wrap)
+        self.hotspot_panel.hide()
+        lay.addWidget(self.hotspot_panel)
+
+        # 4. 底部操作行
         foot_row = QHBoxLayout()
         foot_row.setSpacing(8)
         self.btn_copy_qr = QPushButton("复制二维码")
@@ -5325,10 +5605,37 @@ class ImageShareQrDialog(QDialog):
 
         self._start_lan_server()
 
+    def _populate_ip_combo(self, ips, select_ip=None):
+        self.combo_ip.blockSignals(True)
+        self.combo_ip.clear()
+        for ip in ips:
+            label = f"{ip}（电脑热点）" if ip.startswith("192.168.137.") else ip
+            self.combo_ip.addItem(label, ip)
+        if select_ip and select_ip in ips:
+            self.combo_ip.setCurrentIndex(ips.index(select_ip))
+        elif ips:
+            self.combo_ip.setCurrentIndex(0)
+        self.combo_ip.blockSignals(False)
+
+    def _reload_lan_ips(self, prefer_hotspot: bool = False):
+        prev = self.combo_ip.currentData()
+        self._lan_ips = detect_lan_ipv4_candidates(prefer_hotspot=prefer_hotspot)
+        pick = None
+        if prefer_hotspot:
+            for ip in self._lan_ips:
+                if ip.startswith("192.168.137."):
+                    pick = ip
+                    break
+        elif prev in self._lan_ips:
+            pick = prev
+        self._populate_ip_combo(self._lan_ips, select_ip=pick)
+        self._refresh_lan_qr()
+
     def _size_text(self):
-        kb = max(1, int(round(len(self._png_bytes) / 1024.0)))
-        s = f"{kb / 1024.0:.2f} MB" if kb >= 1024 else f"{kb} KB"
-        return f"{self._img_w}×{self._img_h} px · {s}"
+        sz = _format_size_human(self._file_size)
+        if self._is_video:
+            return f"{self._filename} · {sz}"
+        return f"{self._img_w}×{self._img_h} px · {sz}"
 
     def _set_qr_url(self, url: str, status: str, empty_text: str = None):
         self._current_url = url or ""
@@ -5344,121 +5651,145 @@ class ImageShareQrDialog(QDialog):
         pm = generate_qr_pixmap(self._current_url, target_size=340, border=3)
         self._qr_pixmap = pm
         self.qr_label.setText("")
-        self.qr_label.setPixmap(pm.scaled(248, 248, Qt.KeepAspectRatio, Qt.FastTransformation))
+        self.qr_label.setPixmap(pm.scaled(244, 244, Qt.KeepAspectRatio, Qt.FastTransformation))
         self.status_label.setText(status)
         self.btn_copy_qr.setEnabled(True)
         self.btn_copy_url.setEnabled(True)
 
     def _start_lan_server(self):
-        if not self._png_bytes:
+        if self._is_video:
+            if not self._video_path or not os.path.isfile(self._video_path):
+                self._set_qr_url("", "视频文件不存在，无法生成传输二维码。")
+                return
+        elif not self._png_bytes:
             self._set_qr_url("", "图片为空，无法生成传图二维码。")
             return
         if self._lan_server is None:
             try:
-                srv = LanImageShareServer(self._png_bytes, filename=self._filename)
+                if self._is_video:
+                    srv = LanMediaShareServer(file_path=self._video_path, filename=self._filename, media_kind="video")
+                else:
+                    srv = LanImageShareServer(self._png_bytes, filename=self._filename)
                 srv.start()
                 self._lan_server = srv
             except Exception as e:
-                self._set_qr_url("", f"启动局域网传图服务失败：{e}")
+                self._set_qr_url("", f"启动局域网传输服务失败：{e}")
                 return
         self._refresh_lan_qr()
 
     def _refresh_lan_qr(self):
-        if not self.btn_mode_lan.isChecked() or self._lan_server is None:
+        if self._lan_server is None:
             return
         ip = self.combo_ip.currentData() or self._lan_ips[0]
         url = self._lan_server.url_for_ip(ip)
-        self._set_qr_url(url, f"同 Wi-Fi 手机扫码即收高清原图（{self._size_text()}）· 关窗自动停服")
-
-    def _switch_mode(self, mode: str):
-        is_lan = (mode == "lan")
-        self.btn_mode_lan.setChecked(is_lan)
-        self.btn_mode_relay.setChecked(not is_lan)
-        self.lan_bar.setVisible(is_lan)
-        self.relay_bar.setVisible(not is_lan)
-        if is_lan:
-            self._start_lan_server()
-            return
-        if self._remote_token and self._remote_server_url:
-            # 复用当前已上传但尚未销毁的跨网链接
-            url = f"{self._remote_server_url.rstrip('/')}/v/{self._remote_token}"
-            self._set_qr_url(url, f"跨网可扫（{self._size_text()}）· 首次打开后 60 秒或关窗即从内存销毁")
-            self.btn_destroy_relay.setVisible(True)
-            return
-        cfg = load_settings()
-        s_url = str(cfg.get("share_server_url") or "").strip()
-        s_tok = str(cfg.get("share_server_token") or "").strip()
-        if not s_url or not s_tok:
-            self._set_qr_url(
-                "",
-                "配置后可跨网络扫码收图（纯内存暂存，首次访问 60 秒或关窗即删）",
-                empty_text="尚未配置个人中转服务器\n\n请到「系统设置 → 通用与保存」填写\n中转服务器地址 (HTTPS) 与上传密钥",
-            )
-            self.btn_upload_relay.setEnabled(False)
+        if ip.startswith("192.168.137."):
+            hint = f"已切换至电脑热点地址（{self._size_text()}）· 关窗自动停服"
+        elif self._is_video:
+            hint = f"同 Wi-Fi 手机扫码即播/下载视频（{self._size_text()}）· 关窗自动停服"
         else:
-            self._set_qr_url(
-                "",
-                f"目标服务器：{s_url} · {self._size_text()}",
-                empty_text="点击下方按钮后才会上传到你的服务器\n（首次打开 60 秒后自动销毁，关闭本窗口立即销毁）",
-            )
-            self.btn_upload_relay.setEnabled(True)
-        self.btn_destroy_relay.setVisible(False)
+            hint = f"同 Wi-Fi 手机扫码即收高清原图（{self._size_text()}）· 关窗自动停服"
+        self._set_qr_url(url, hint)
 
-    def _start_relay_upload(self):
-        cfg = load_settings()
-        s_url = str(cfg.get("share_server_url") or "").strip()
-        s_tok = str(cfg.get("share_server_token") or "").strip()
-        if not s_url or not s_tok:
-            QMessageBox.information(self, "未配置服务器", "请先在「系统设置 → 通用与保存」配置中转服务器地址与上传密钥。")
+    def _toggle_hotspot_section(self):
+        self._hotspot_expanded = not self._hotspot_expanded
+        self.hotspot_panel.setVisible(self._hotspot_expanded)
+        self.btn_hotspot_expander.setText(
+            "▾  收起电脑热点直连" if self._hotspot_expanded else "▸  不在同一 Wi-Fi？开启电脑热点直连"
+        )
+        if self._hotspot_expanded and not self._hotspot_queried:
+            self._hotspot_queried = True
+            self._run_hotspot_action("status")
+        QTimer.singleShot(0, self.adjustSize)
+
+    def _run_hotspot_action(self, action: str):
+        if self._hotspot_worker is not None and self._hotspot_worker.isRunning():
             return
-        self.btn_upload_relay.setEnabled(False)
-        self.btn_upload_relay.setText("正在上传...")
-        self.status_label.setText("正在上传到个人服务器...")
-        w = _ShareUploadWorker(self._png_bytes, s_url, s_tok, self._filename, parent=self)
-        self._upload_worker = w
+        self.btn_hotspot_toggle.setEnabled(False)
+        if action == "start":
+            self.hotspot_status_lbl.setText("正在开启 Windows 移动热点...")
+        elif action == "stop":
+            self.hotspot_status_lbl.setText("正在关闭 Windows 移动热点...")
+        else:
+            self.hotspot_status_lbl.setText("正在检测电脑热点状态...")
+        w = _HotspotOpWorker(action, parent=self)
+        self._hotspot_worker = w
 
-        def _on_ok(res, _w=w, _u=s_url, _t=s_tok):
-            if self._cleaned_up or self._upload_worker is not _w:
-                # 窗口在上传途中已关闭：立即远程销毁，避免孤儿图片残留
-                threading.Thread(
-                    target=delete_from_share_server,
-                    args=(_u, res.get("token", ""), _t),
-                    daemon=True,
-                ).start()
+        def _on_done(info, _w=w, _act=action):
+            if self._cleaned_up or self._hotspot_worker is not _w:
                 return
-            self._upload_worker = None
-            self._remote_token = res["token"]
-            self._remote_server_url = _u
-            self._remote_upload_token = _t
-            self.btn_upload_relay.setText("重新上传")
-            self.btn_upload_relay.setEnabled(True)
-            self.btn_destroy_relay.setVisible(True)
-            if self.btn_mode_relay.isChecked():
-                self._set_qr_url(
-                    res["url"],
-                    f"跨网可扫（{self._size_text()}）· 首次访问后 {res['post_access_ttl']} 秒或关窗即销毁",
-                )
+            self._hotspot_worker = None
+            self._apply_hotspot_info(info, from_action=_act)
 
-        def _on_err(msg, _w=w):
-            if self._cleaned_up or self._upload_worker is not _w:
-                return
-            self._upload_worker = None
-            self.btn_upload_relay.setText("上传并生成跨网二维码")
-            self.btn_upload_relay.setEnabled(True)
-            self._set_qr_url("", "未生成跨网链接，可重试或切回局域网模式", empty_text=f"上传失败\n{msg}")
-
-        w.succeeded.connect(_on_ok)
-        w.failed.connect(_on_err)
+        w.finished_info.connect(_on_done)
         w.start()
 
-    def _destroy_remote_now(self):
-        tok, s_url, u_tok = self._remote_token, self._remote_server_url, self._remote_upload_token
-        self._remote_token = ""
-        self.btn_destroy_relay.setVisible(False)
-        if tok and s_url and u_tok:
-            threading.Thread(target=delete_from_share_server, args=(s_url, tok, u_tok), daemon=True).start()
-        if self.btn_mode_relay.isChecked():
-            self._set_qr_url("", "原二维码已失效，可重新上传或关闭窗口", empty_text="已通知服务器从内存销毁该图片")
+    def _apply_hotspot_info(self, info: dict, from_action: str = "status"):
+        self._hotspot_info = dict(info or {})
+        supported = bool(self._hotspot_info.get("supported"))
+        is_on = bool(self._hotspot_info.get("on"))
+        ssid = str(self._hotspot_info.get("ssid") or "").strip()
+        pwd = str(self._hotspot_info.get("passphrase") or "")
+        reason = str(self._hotspot_info.get("reason") or "").strip()
+
+        if not supported:
+            self.hotspot_status_lbl.setText(reason or "未检测到无线网卡，无法开启电脑热点")
+            self.btn_hotspot_toggle.setText("不可用")
+            self.btn_hotspot_toggle.setEnabled(False)
+            self.hotspot_qr_wrap.hide()
+            QTimer.singleShot(0, self.adjustSize)
+            return
+
+        self.btn_hotspot_toggle.setEnabled(True)
+        if is_on:
+            self.hotspot_status_lbl.setText("电脑热点已开启（关闭本窗口不会自动关热点）")
+            self.btn_hotspot_toggle.setText("关闭热点")
+            payload = format_wifi_qr_payload(ssid, pwd)
+            if payload:
+                wpm = generate_qr_pixmap(payload, target_size=220, border=2)
+                self.hotspot_qr_label.setPixmap(wpm.scaled(124, 124, Qt.KeepAspectRatio, Qt.FastTransformation))
+                self.hotspot_ssid_lbl.setText(f"热点：{ssid}")
+                self._refresh_hotspot_pass_label()
+                self.hotspot_qr_wrap.show()
+            else:
+                self.hotspot_qr_wrap.hide()
+            # 热点已开启：延迟一小会等 Windows 分配 192.168.137.1 后刷新 IP 列表
+            delay_ms = 650 if from_action == "start" else 50
+            QTimer.singleShot(delay_ms, lambda: (not self._cleaned_up) and self._reload_lan_ips(prefer_hotspot=True))
+        else:
+            self.hotspot_status_lbl.setText(reason or "电脑热点未开启，点击右侧按钮可一键开启")
+            self.btn_hotspot_toggle.setText("开启热点")
+            self.hotspot_qr_wrap.hide()
+            if from_action == "stop":
+                QTimer.singleShot(300, lambda: (not self._cleaned_up) and self._reload_lan_ips(prefer_hotspot=False))
+        QTimer.singleShot(0, self.adjustSize)
+
+    def _refresh_hotspot_pass_label(self):
+        pwd = str(self._hotspot_info.get("passphrase") or "")
+        if not pwd:
+            self.hotspot_pass_lbl.setText("密码：无密码")
+            self.btn_show_hs_pass.hide()
+            return
+        self.btn_show_hs_pass.show()
+        if self._hotspot_pass_visible:
+            self.hotspot_pass_lbl.setText(f"密码：{pwd}")
+            self.btn_show_hs_pass.setText("隐藏密码")
+        else:
+            self.hotspot_pass_lbl.setText("密码：••••••••")
+            self.btn_show_hs_pass.setText("显示密码")
+
+    def _toggle_hotspot_pass_visibility(self):
+        self._hotspot_pass_visible = not self._hotspot_pass_visible
+        self._refresh_hotspot_pass_label()
+
+    def _on_hotspot_toggle_clicked(self):
+        is_on = bool(self._hotspot_info.get("on"))
+        self._run_hotspot_action("stop" if is_on else "start")
+
+    def _open_windows_hotspot_settings(self):
+        try:
+            os.startfile("ms-settings:network-mobilehotspot")
+        except Exception as e:
+            QMessageBox.information(self, "提示", f"请手动打开 Windows 设置 → 网络和 Internet → 移动热点。\n({e})")
 
     def _copy_qr(self):
         if self._qr_pixmap and not self._qr_pixmap.isNull():
@@ -5482,10 +5813,6 @@ class ImageShareQrDialog(QDialog):
             except Exception:
                 pass
             self._lan_server = None
-        if self._remote_token and self._remote_server_url and self._remote_upload_token:
-            tok, s_url, u_tok = self._remote_token, self._remote_server_url, self._remote_upload_token
-            self._remote_token = ""
-            threading.Thread(target=delete_from_share_server, args=(s_url, tok, u_tok), daemon=True).start()
 
     def done(self, result):
         self._cleanup_resources()
@@ -5497,10 +5824,21 @@ class ImageShareQrDialog(QDialog):
 
 
 def open_image_share_qr_dialog(pixmap: QPixmap, parent=None):
-    """打开双模式扫码传图弹窗（默认局域网直连，不上传外网）。"""
+    """打开局域网扫码传图弹窗（内置默认折叠的电脑热点直连）。"""
     if pixmap is None or pixmap.isNull():
         return None
-    dlg = ImageShareQrDialog(pixmap, parent=parent)
+    dlg = ImageShareQrDialog(pixmap=pixmap, parent=parent)
+    _ACTIVE_QR_DIALOGS.append(dlg)
+    dlg.finished.connect(lambda _r, _d=dlg: _ACTIVE_QR_DIALOGS.remove(_d) if _d in _ACTIVE_QR_DIALOGS else None)
+    return exec_dialog_nonmodal(dlg)
+
+
+def open_video_share_qr_dialog(video_path: str, parent=None):
+    """打开局域网扫码传视频弹窗（支持 64KB 流式 Range 播放/下载与电脑热点直连）。"""
+    if not video_path or not os.path.isfile(video_path):
+        QMessageBox.warning(parent, "无法传输", "未找到有效的视频文件。")
+        return None
+    dlg = ImageShareQrDialog(video_path=video_path, parent=parent)
     _ACTIVE_QR_DIALOGS.append(dlg)
     dlg.finished.connect(lambda _r, _d=dlg: _ACTIVE_QR_DIALOGS.remove(_d) if _d in _ACTIVE_QR_DIALOGS else None)
     return exec_dialog_nonmodal(dlg)
@@ -19060,6 +19398,17 @@ class SettingsDialog(QDialog):
         card_ux.add_row("快捷操作指引条", "", self.cb_show_mode_hints)
         self.cb_drawer_hover = CodexSwitch()
         card_ux.add_row("开启贴图储藏柜", "", self.cb_drawer_hover)
+        self.spin_drawer_video_max_mb = QSpinBox()
+        self.spin_drawer_video_max_mb.setRange(10, 2048)
+        self.spin_drawer_video_max_mb.setSingleStep(10)
+        self.spin_drawer_video_max_mb.setSuffix(" MB")
+        self.spin_drawer_video_max_mb.setFixedSize(120, 32)
+        self.spin_drawer_video_max_mb.setStyleSheet(
+            "QSpinBox { background: #FFFFFF; color: #1B1B1B; border: 1px solid #E5E5E5; "
+            "border-bottom: 1px solid #C5C5C5; border-radius: 4px; padding: 2px 8px; font-size: 12.5px; } "
+            "QSpinBox:focus { border: 1px solid #E5E5E5; border-bottom: 2px solid #005FB8; }"
+        )
+        card_ux.add_row("抽屉视频大小上限", "", self.spin_drawer_video_max_mb)
         self.cb_text_drawer_enabled = CodexSwitch()
         card_ux.add_row("开启文本抽屉", "", self.cb_text_drawer_enabled)
         self.cb_text_drawer_remove_on_drop = CodexSwitch()
@@ -19069,16 +19418,6 @@ class SettingsDialog(QDialog):
         self.cb_pin_border = CodexSwitch()
         card_ux.add_row("显示贴图边框", "", self.cb_pin_border)
         p1_lay.addWidget(card_ux)
-
-        self._add_section_label(p1_lay, "跨网扫码传图服务器（可选）")
-        card_share = CodexCard()
-        self.input_share_server_url = QLineEdit()
-        self.input_share_server_url.setFixedWidth(275)
-        self.input_share_server_url.setPlaceholderText("例如 https://你的域名/share (留空仅用局域网)")
-        card_share.add_row("中转服务器地址", "", self.input_share_server_url)
-        share_tok_wrap, self.input_share_server_token = self._make_secret_key_input("填写服务器 SHARE_UPLOAD_TOKEN")
-        card_share.add_row("上传密钥 (Token)", "", share_tok_wrap)
-        p1_lay.addWidget(card_share)
         p1_lay.addStretch(1)
         return p1_scroll
 
@@ -19436,12 +19775,15 @@ class SettingsDialog(QDialog):
         self.cb_auto_start.setChecked(is_autostart_enabled() if sys.platform == "win32" else bool(s.get("auto_start", False)))
         self.cb_show_mode_hints.setChecked(bool(s.get("show_mode_hints", True)))
         self.cb_drawer_hover.setChecked(bool(s.get("drawer_hover_enabled", True)))
+        try:
+            vid_max_mb = int(s.get("drawer_video_max_mb", 100) or 100)
+        except Exception:
+            vid_max_mb = 100
+        self.spin_drawer_video_max_mb.setValue(max(10, min(2048, vid_max_mb)))
         self.cb_text_drawer_enabled.setChecked(bool(s.get("text_drawer_enabled", True)))
         self.cb_text_drawer_remove_on_drop.setChecked(bool(s.get("text_drawer_remove_on_drop", False)))
         self.cb_text_drawer_drag_sync_clipboard.setChecked(bool(s.get("text_drawer_drag_sync_clipboard", False)))
         self.cb_pin_border.setChecked(bool(s.get("pin_border_enabled", False)))
-        self.input_share_server_url.setText(str(s.get("share_server_url", "") or "").strip())
-        self.input_share_server_token.setText(str(s.get("share_server_token", "") or "").strip())
         self.cb_auto_update.setChecked(bool(s.get("auto_check_update", True)))
 
         fmt = s.get("save_format", "png").lower()
@@ -19621,22 +19963,13 @@ class SettingsDialog(QDialog):
                 return
             clean_urls[pid] = res_u
         clean_custom_keys = {pid: key for pid, key in self._ai_custom_keys_buf.items() if key}
-        share_url_raw = self.input_share_server_url.text().strip()
-        clean_share_url = ""
-        if share_url_raw:
-            ok_su, res_su = validate_custom_api_url(share_url_raw)
-            if not ok_su:
-                QMessageBox.warning(self, "中转服务器地址无效", f"跨网扫码传图服务器地址无效：\n{res_su}")
-                return
-            clean_share_url = res_su
         new_settings = {
             "default_save_dir": self.input_save_dir.text().strip(),
             "auto_save_enabled": self.cb_auto_save.isChecked(),
             "auto_start": actual_autostart,
             "show_mode_hints": self.cb_show_mode_hints.isChecked(),
-            "share_server_url": clean_share_url,
-            "share_server_token": self.input_share_server_token.text().strip(),
             "drawer_hover_enabled": self.cb_drawer_hover.isChecked(),
+            "drawer_video_max_mb": int(self.spin_drawer_video_max_mb.value()),
             "text_drawer_enabled": self.cb_text_drawer_enabled.isChecked(),
             "text_drawer_remove_on_drop": self.cb_text_drawer_remove_on_drop.isChecked(),
             "text_drawer_drag_sync_clipboard": self.cb_text_drawer_drag_sync_clipboard.isChecked(),
@@ -20582,10 +20915,596 @@ class RecordingToolbar(FrostedBarWidget):
         self.time_label.setText(f"{m:02d}:{s:02d}")
 
 
+class VideoPinWindow(QWidget):
+    """置顶悬浮视频贴图窗口：基于 OpenCV 流式解码，支持拖动/滚轮缩放/透明度/倍速/进度拖动/拖入抽屉/扫码传手机。"""
+
+    is_video_pin = True
+
+    def __init__(self, video_path, main_app_ref=None, initial_pos=None, zoom_factor=1.0, owns_file=False):
+        super().__init__()
+        self.video_path = os.path.abspath(video_path)
+        self.main_app_ref = main_app_ref
+        self._owns_file = bool(owns_file)
+        self._pin_closed = False
+        self._boss_hidden = False
+        self._was_playing_before_boss = False
+        self._dropped_to_drawer = False
+        self._is_mini_for_drawer = False
+        self._left_dragging = False
+        self._scrubbing = False
+        self._hovered = False
+        self.drag_position = QPoint()
+
+        self.cap = None
+        self.fps = 30.0
+        self.total_frames = 0
+        self.current_frame = 0
+        self.video_w = 480
+        self.video_h = 300
+        self.duration = 0.0
+        self.is_playing = True
+        self.loop_enabled = True
+        self.playback_speed = 1.0
+        self.opacity_level = 1.0
+        self.pixmap = QPixmap()
+        self._hud_text = ""
+        self._hud_timer = QTimer(self)
+        self._hud_timer.setSingleShot(True)
+        self._hud_timer.timeout.connect(self._clear_hud)
+
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+        if not self._open_video():
+            raise RuntimeError(f"无法打开视频文件：{self.video_path}")
+
+        screen = QApplication.screenAt(initial_pos) if initial_pos else QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+        z = float(zoom_factor) if zoom_factor else 1.0
+        max_w = avail.width() * 0.72
+        max_h = avail.height() * 0.72
+        if z == 1.0 and (self.video_w > max_w or self.video_h > max_h):
+            z = max(0.15, round(min(max_w / max(1, self.video_w), max_h / max(1, self.video_h)), 3))
+        self.zoom_factor = max(0.15, min(3.0, z))
+        self._normal_zoom = self.zoom_factor
+        w = max(180, int(round(self.video_w * self.zoom_factor)))
+        h = max(120, int(round(self.video_h * self.zoom_factor)))
+        self.resize(w, h)
+        self._normal_size = self.size()
+
+        if initial_pos is not None:
+            px = max(avail.left(), min(avail.right() + 1 - w, initial_pos.x()))
+            py = max(avail.top(), min(avail.bottom() + 1 - h, initial_pos.y()))
+            self.move(px, py)
+        else:
+            self.move(
+                avail.left() + max(20, (avail.width() - w) // 2),
+                avail.top() + max(20, (avail.height() - h) // 2),
+            )
+
+        self.play_timer = QTimer(self)
+        self.play_timer.timeout.connect(self._on_tick)
+        self._sync_timer_interval()
+        if self.total_frames > 1:
+            self.play_timer.start()
+        else:
+            self.is_playing = False
+
+        self.show()
+        self.raise_()
+
+    def _open_video(self):
+        if not self.video_path or not os.path.isfile(self.video_path):
+            return False
+        cap = cv2.VideoCapture(self.video_path)
+        if not cap.isOpened():
+            return False
+        self.cap = cap
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        self.fps = fps if 0.5 <= fps <= 240.0 else 30.0
+        self.total_frames = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+        self.video_w = max(1, int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0))
+        self.video_h = max(1, int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0))
+        ret, frame = cap.read()
+        if not ret or frame is None:
+            cap.release()
+            self.cap = None
+            return False
+        self.video_h, self.video_w = frame.shape[:2]
+        self.duration = (float(self.total_frames) / self.fps) if self.total_frames > 0 else 0.0
+        self.current_frame = 0
+        self._set_frame_ndarray(frame)
+        return True
+
+    def _set_frame_ndarray(self, frame):
+        rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        h, w = rgb.shape[:2]
+        qimg = QImage(rgb.data, w, h, rgb.strides[0], QImage.Format_RGB888).copy()
+        self.pixmap = QPixmap.fromImage(qimg)
+        self.update()
+
+    def _sync_timer_interval(self):
+        eff_fps = max(1.0, self.fps * self.playback_speed)
+        self.play_timer.setInterval(max(8, int(round(1000.0 / eff_fps))))
+
+    def _show_hud(self, text, ms=1300):
+        self._hud_text = str(text or "")
+        self._hud_timer.start(ms)
+        self.update()
+
+    def _clear_hud(self):
+        self._hud_text = ""
+        self.update()
+
+    def _on_tick(self):
+        if self._pin_closed or self.cap is None or not self.cap.isOpened() or not self.is_playing:
+            return
+        ret, frame = self.cap.read()
+        if not ret or frame is None:
+            if self.loop_enabled:
+                self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                ret, frame = self.cap.read()
+                if ret and frame is not None:
+                    self.current_frame = 0
+                    self._set_frame_ndarray(frame)
+                    return
+            self.is_playing = False
+            self.play_timer.stop()
+            self.update()
+            return
+        self.current_frame += 1
+        if self.total_frames > 0 and self.current_frame >= self.total_frames:
+            self.current_frame = self.total_frames - 1
+        self._set_frame_ndarray(frame)
+
+    def seek_to_frame(self, idx: int):
+        if self.cap is None or not self.cap.isOpened() or self.total_frames <= 0:
+            return
+        idx = max(0, min(self.total_frames - 1, int(idx)))
+        self.cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ret, frame = self.cap.read()
+        if ret and frame is not None:
+            self.current_frame = idx
+            self._set_frame_ndarray(frame)
+
+    def toggle_play(self):
+        if self.total_frames <= 1:
+            return
+        if self.is_playing:
+            self.is_playing = False
+            self.play_timer.stop()
+            self._show_hud("已暂停")
+        else:
+            if self.total_frames > 0 and self.current_frame >= self.total_frames - 1:
+                self.seek_to_frame(0)
+            self.is_playing = True
+            self.play_timer.start()
+            self._show_hud("继续播放")
+        self.update()
+
+    def set_playback_speed(self, speed: float):
+        self.playback_speed = float(speed)
+        self._sync_timer_interval()
+        self._show_hud(f"倍速 {self.playback_speed:g}x")
+
+    def cycle_playback_speed(self):
+        speeds = [0.5, 1.0, 1.5, 2.0]
+        try:
+            nxt = speeds[(speeds.index(self.playback_speed) + 1) % len(speeds)]
+        except ValueError:
+            nxt = 1.0
+        self.set_playback_speed(nxt)
+
+    def pause_for_boss_hide(self):
+        self._was_playing_before_boss = bool(self.is_playing)
+        if self.is_playing:
+            self.is_playing = False
+            self.play_timer.stop()
+
+    def resume_after_boss_show(self):
+        if getattr(self, "_was_playing_before_boss", False) and not self._pin_closed:
+            self.is_playing = True
+            self.play_timer.start()
+        self._was_playing_before_boss = False
+
+    def reset_transform(self):
+        self.zoom_factor = 1.0
+        self._normal_zoom = 1.0
+        self.opacity_level = 1.0
+        self.setWindowOpacity(1.0)
+        screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+        w = min(int(avail.width() * 0.9), max(180, self.video_w))
+        h = min(int(avail.height() * 0.9), max(120, self.video_h))
+        self.resize(w, h)
+        self._normal_size = self.size()
+        self._show_hud("已重置 1:1")
+
+    def _hud_rects(self):
+        w, h = self.width(), self.height()
+        bar_h = 34
+        bar_rect = QRect(0, max(0, h - bar_h), w, bar_h)
+        play_rect = QRect(8, bar_rect.y() + 5, 24, 24)
+        speed_rect = QRect(max(play_rect.right() + 4, w - 42), bar_rect.y() + 6, 34, 22)
+        time_w = 78 if w >= 260 else 0
+        time_rect = QRect(speed_rect.left() - time_w - 4, bar_rect.y() + 5, time_w, 24)
+        track_left = play_rect.right() + 10
+        track_right = (time_rect.left() if time_w else speed_rect.left()) - 8
+        track_rect = QRect(track_left, bar_rect.y() + 11, max(20, track_right - track_left), 12)
+        close_rect = QRect(max(4, w - 28), 6, 22, 22)
+        return bar_rect, play_rect, track_rect, time_rect, speed_rect, close_rect
+
+    @staticmethod
+    def _fmt_sec(sec: float) -> str:
+        s = max(0, int(round(sec)))
+        return f"{s // 60}:{s % 60:02d}"
+
+    def _scrub_at_x(self, x: int):
+        _, _, track_rect, _, _, _ = self._hud_rects()
+        if track_rect.width() <= 0 or self.total_frames <= 1:
+            return
+        ratio = max(0.0, min(1.0, (x - track_rect.left()) / float(track_rect.width())))
+        self.seek_to_frame(int(round(ratio * (self.total_frames - 1))))
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
+
+        rect = self.rect()
+        if self._is_mini_for_drawer:
+            r = QRectF(rect).adjusted(2, 2, -2, -2)
+            p = QPainterPath()
+            p.addRoundedRect(r, 12, 12)
+            painter.fillPath(p, QBrush(QColor(255, 255, 255, 240)))
+            if not self.pixmap.isNull():
+                inner = r.adjusted(5, 5, -5, -5)
+                scaled = self.pixmap.scaled(int(inner.width()), int(inner.height()), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                painter.save()
+                cp = QPainterPath()
+                cp.addRoundedRect(inner, 7, 7)
+                painter.setClipPath(cp)
+                painter.drawPixmap(
+                    int(inner.x() + (inner.width() - scaled.width()) / 2),
+                    int(inner.y() + (inner.height() - scaled.height()) / 2),
+                    scaled,
+                )
+                painter.restore()
+            painter.setPen(QPen(QColor(0, 95, 184, 220), 2.0))
+            painter.drawPath(p)
+            return
+
+        painter.fillRect(rect, QColor(15, 15, 18))
+        if not self.pixmap.isNull():
+            scaled = self.pixmap.scaled(rect.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            ix = (rect.width() - scaled.width()) // 2
+            iy = (rect.height() - scaled.height()) // 2
+            painter.drawPixmap(ix, iy, scaled)
+
+        # 边框（跟随用户贴图边框开关，默认细灰边以区分视频边界）
+        border_on = bool(self.main_app_ref and getattr(self.main_app_ref, "pin_border_enabled", False))
+        painter.setPen(QPen(QColor(0, 95, 184, 210) if border_on else QColor(255, 255, 255, 55), 2.0 if border_on else 1.0))
+        painter.drawRect(rect.adjusted(0, 0, -1, -1))
+
+        # 悬停迷你控制条
+        if (self._hovered or not self.is_playing or self._scrubbing) and not self._left_dragging:
+            bar_rect, play_rect, track_rect, time_rect, speed_rect, close_rect = self._hud_rects()
+            painter.fillRect(bar_rect, QColor(18, 18, 22, 185))
+
+            # 播放/暂停按钮
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 235))
+            if self.is_playing:
+                painter.drawRoundedRect(QRectF(play_rect.x() + 6, play_rect.y() + 5, 4, 14), 1, 1)
+                painter.drawRoundedRect(QRectF(play_rect.x() + 13, play_rect.y() + 5, 4, 14), 1, 1)
+            else:
+                tri = QPainterPath()
+                tri.moveTo(play_rect.x() + 7, play_rect.y() + 4)
+                tri.lineTo(play_rect.x() + 19, play_rect.y() + 12)
+                tri.lineTo(play_rect.x() + 7, play_rect.y() + 20)
+                tri.closeSubpath()
+                painter.fillPath(tri, QColor(255, 255, 255, 240))
+
+            # 进度条
+            cy = track_rect.center().y()
+            bg_line = QRectF(track_rect.left(), cy - 2, track_rect.width(), 4)
+            painter.setBrush(QColor(255, 255, 255, 75))
+            painter.drawRoundedRect(bg_line, 2, 2)
+            ratio = (self.current_frame / float(max(1, self.total_frames - 1))) if self.total_frames > 1 else 0.0
+            ratio = max(0.0, min(1.0, ratio))
+            fg_w = max(0.0, track_rect.width() * ratio)
+            painter.setBrush(QColor(0, 120, 212))
+            painter.drawRoundedRect(QRectF(track_rect.left(), cy - 2, fg_w, 4), 2, 2)
+            knob_x = track_rect.left() + fg_w
+            painter.setBrush(QColor(255, 255, 255))
+            painter.drawEllipse(QPointF(knob_x, cy), 4.5, 4.5)
+
+            # 时间与倍速
+            hud_font = QFont("Segoe UI", 8)
+            painter.setFont(hud_font)
+            if time_rect.width() > 0:
+                cur_sec = self.current_frame / max(1.0, self.fps)
+                painter.setPen(QColor(235, 235, 240))
+                painter.drawText(time_rect, Qt.AlignCenter, f"{self._fmt_sec(cur_sec)} / {self._fmt_sec(self.duration)}")
+
+            sp_path = QPainterPath()
+            sp_path.addRoundedRect(QRectF(speed_rect), 4, 4)
+            painter.fillPath(sp_path, QColor(255, 255, 255, 38))
+            painter.setPen(QColor(255, 255, 255))
+            painter.drawText(speed_rect, Qt.AlignCenter, f"{self.playback_speed:g}x")
+
+            # 右上角关闭圆钮
+            cp = QPainterPath()
+            cp.addEllipse(QRectF(close_rect))
+            painter.fillPath(cp, QColor(18, 18, 22, 165))
+            painter.setPen(QColor(255, 255, 255, 235))
+            painter.drawText(close_rect, Qt.AlignCenter, "✕")
+
+        if self._hud_text:
+            painter.setFont(QFont("Microsoft YaHei UI", 10, QFont.DemiBold))
+            fm = painter.fontMetrics()
+            tw = fm.horizontalAdvance(self._hud_text) + 24
+            th = 30
+            hr = QRectF((rect.width() - tw) / 2.0, (rect.height() - th) / 2.0, tw, th)
+            hp = QPainterPath()
+            hp.addRoundedRect(hr, 8, 8)
+            painter.fillPath(hp, QColor(18, 18, 22, 200))
+            painter.setPen(QColor(255, 255, 255))
+            painter.drawText(hr, Qt.AlignCenter, self._hud_text)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            pos = event.pos()
+            if self._hovered or not self.is_playing:
+                bar_rect, play_rect, track_rect, _time_rect, speed_rect, close_rect = self._hud_rects()
+                if close_rect.contains(pos):
+                    self.close()
+                    event.accept()
+                    return
+                if play_rect.contains(pos):
+                    self.toggle_play()
+                    event.accept()
+                    return
+                if speed_rect.contains(pos):
+                    self.cycle_playback_speed()
+                    event.accept()
+                    return
+                if track_rect.adjusted(-4, -6, 4, 6).contains(pos):
+                    self._scrubbing = True
+                    self._scrub_at_x(pos.x())
+                    event.accept()
+                    return
+                if bar_rect.contains(pos):
+                    event.accept()
+                    return
+            self._left_dragging = True
+            self.drag_position = event.globalPos() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._scrubbing and (event.buttons() & Qt.LeftButton):
+            self._scrub_at_x(event.pos().x())
+            event.accept()
+            return
+        if self._left_dragging and (event.buttons() & Qt.LeftButton):
+            gpos = event.globalPos()
+            drawer = getattr(self.main_app_ref, "pin_drawer", None) if self.main_app_ref else None
+            is_near_drawer = bool(drawer and drawer.check_proximity(gpos))
+            if is_near_drawer:
+                if not self._is_mini_for_drawer:
+                    self._is_mini_for_drawer = True
+                    self._normal_size = self.size()
+                    self._normal_zoom = self.zoom_factor
+                    self.resize(100, 100)
+                    self.drag_position = QPoint(50, 50)
+                    self.update()
+            elif self._is_mini_for_drawer:
+                self._is_mini_for_drawer = False
+                self.resize(self._normal_size)
+                self.zoom_factor = self._normal_zoom
+                self.drag_position = QPoint(self._normal_size.width() // 2, self._normal_size.height() // 2)
+                self.update()
+
+            self.move(gpos - self.drag_position)
+            if drawer is not None:
+                drawer.on_external_pin_drag(self, gpos)
+                if is_near_drawer:
+                    drawer._keep_dragged_windows_on_top(extra_win=self)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            if self._scrubbing:
+                self._scrubbing = False
+                event.accept()
+                return
+            if self._left_dragging:
+                self._left_dragging = False
+                gpos = event.globalPos()
+                drawer = getattr(self.main_app_ref, "pin_drawer", None) if self.main_app_ref else None
+                if drawer is not None and drawer.on_external_pin_released(self, gpos):
+                    event.accept()
+                    return
+                if self._is_mini_for_drawer:
+                    self._is_mini_for_drawer = False
+                    self.resize(self._normal_size)
+                    self.zoom_factor = self._normal_zoom
+                    self.move(max(0, gpos.x() - self._normal_size.width() // 2),
+                              max(0, gpos.y() - self._normal_size.height() // 2))
+                    self.update()
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            bar_rect, _, _, _, _, close_rect = self._hud_rects()
+            if not bar_rect.contains(event.pos()) and not close_rect.contains(event.pos()):
+                self.toggle_play()
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        if event.modifiers() & Qt.ControlModifier:
+            step = 0.08 if delta > 0 else -0.08
+            self.opacity_level = max(0.2, min(1.0, round(self.opacity_level + step, 2)))
+            self.setWindowOpacity(self.opacity_level)
+            self._show_hud(f"透明度 {int(round(self.opacity_level * 100))}%")
+            event.accept()
+            return
+
+        factor = 1.1 if delta > 0 else 0.9
+        screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+        new_z = max(0.15, min(3.0, self.zoom_factor * factor))
+        nw = int(round(self.video_w * new_z))
+        nh = int(round(self.video_h * new_z))
+        if nw < 160 or nh < 100 or nw > int(avail.width() * 0.95) or nh > int(avail.height() * 0.95):
+            return
+        old_center = self.geometry().center()
+        self.zoom_factor = new_z
+        self._normal_zoom = new_z
+        self.resize(nw, nh)
+        self._normal_size = self.size()
+        self.move(old_center.x() - nw // 2, old_center.y() - nh // 2)
+        self._show_hud(f"缩放 {int(round(self.zoom_factor * 100))}%")
+        event.accept()
+
+    def keyPressEvent(self, event):
+        k = event.key()
+        if k == Qt.Key_Escape:
+            self.close()
+        elif k == Qt.Key_Space:
+            self.toggle_play()
+        elif k == Qt.Key_1:
+            self.reset_transform()
+        elif k == Qt.Key_Left:
+            self.seek_to_frame(self.current_frame - max(1, int(round(self.fps))))
+        elif k == Qt.Key_Right:
+            self.seek_to_frame(self.current_frame + max(1, int(round(self.fps))))
+        else:
+            super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        menu.setStyleSheet(CODEX_MENU_QSS)
+        act_drawer = menu.addAction("🗄️ 存入抽屉 (Drawer)")
+        act_play = menu.addAction("⏸ 暂停播放 (Space)" if self.is_playing else "▶ 继续播放 (Space)")
+        act_loop = menu.addAction("🔁 循环播放")
+        act_loop.setCheckable(True)
+        act_loop.setChecked(self.loop_enabled)
+
+        speed_menu = menu.addMenu("⚡ 播放倍速")
+        speed_menu.setStyleSheet(CODEX_MENU_QSS)
+        speed_actions = {}
+        for sp in (0.5, 1.0, 1.5, 2.0):
+            sa = speed_menu.addAction(f"{sp:g}x")
+            sa.setCheckable(True)
+            sa.setChecked(abs(self.playback_speed - sp) < 0.01)
+            speed_actions[sa] = sp
+
+        menu.addSeparator()
+        act_share = menu.addAction("📲 扫码传视频 (二维码)")
+        act_copy_frame = menu.addAction("📸 复制当前帧图片")
+        act_save = menu.addAction("💾 另存视频为...")
+        act_reset = menu.addAction("⚖️ 1:1 原始大小与重置透明度 (1)")
+        menu.addSeparator()
+        act_close = menu.addAction("❌ 关闭视频贴图 (Esc)")
+
+        chosen = menu.exec_(self.mapToGlobal(event.pos()))
+        if chosen is None:
+            return
+        if chosen == act_drawer:
+            drawer = getattr(self.main_app_ref, "pin_drawer", None) if self.main_app_ref else None
+            if drawer is not None:
+                drawer.add_video_pin_directly(self)
+        elif chosen == act_play:
+            self.toggle_play()
+        elif chosen == act_loop:
+            self.loop_enabled = act_loop.isChecked()
+            self._show_hud("循环已开启" if self.loop_enabled else "循环已关闭")
+        elif chosen in speed_actions:
+            self.set_playback_speed(speed_actions[chosen])
+        elif chosen == act_share:
+            open_video_share_qr_dialog(self.video_path, parent=None)
+        elif chosen == act_copy_frame:
+            if not self.pixmap.isNull():
+                QApplication.clipboard().setPixmap(self.pixmap)
+                self._show_hud("已复制当前帧")
+        elif chosen == act_save:
+            ext = os.path.splitext(self.video_path)[1].lower() or ".mp4"
+            out_path, _ = QFileDialog.getSaveFileName(
+                self, "保存视频", f"Capture_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext}",
+                f"视频文件 (*{ext});;MP4 视频 (*.mp4);;所有文件 (*.*)",
+            )
+            if out_path:
+                try:
+                    shutil.copyfile(self.video_path, out_path)
+                    self._show_hud("视频已保存")
+                except Exception as e:
+                    QMessageBox.warning(self, "保存失败", f"保存视频失败：{e}")
+        elif chosen == act_reset:
+            self.reset_transform()
+        elif chosen == act_close:
+            self.close()
+
+    def closeEvent(self, event):
+        if not self._pin_closed:
+            self._pin_closed = True
+            self.is_playing = False
+            try:
+                if hasattr(self, "play_timer") and self.play_timer.isActive():
+                    self.play_timer.stop()
+            except Exception:
+                pass
+            try:
+                if self.cap is not None:
+                    self.cap.release()
+                    self.cap = None
+            except Exception:
+                pass
+            if self.main_app_ref and hasattr(self.main_app_ref, "on_pin_closed"):
+                try:
+                    self.main_app_ref.on_pin_closed(self)
+                except Exception:
+                    pass
+            if self._owns_file and self.video_path:
+                try:
+                    base = os.path.abspath(REC_TEMP_FOLDER)
+                    target = os.path.abspath(self.video_path)
+                    if os.path.commonpath([base, target]) == base and os.path.isfile(target):
+                        os.remove(target)
+                except Exception:
+                    pass
+        super().closeEvent(event)
+
+
 class RecordingExportDialog(QDialog):
-    def __init__(self, info, parent=None):
+    def __init__(self, info, parent=None, main_app_ref=None):
         super().__init__(parent)
         self.info = info
+        self.main_app_ref = main_app_ref
         self.video_path = info.get('video_path', '')
         self._source_container = detect_video_container(self.video_path)
         self.temp_gif_path = None
@@ -20601,7 +21520,7 @@ class RecordingExportDialog(QDialog):
 
         self.setWindowTitle("屏幕录制 - 导出预览")
         self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
-        self.setMinimumSize(620, 440)
+        self.setMinimumSize(720, 460)
         self.setAttribute(Qt.WA_StyledBackground, True)
 
         self.setStyleSheet(CODEX_DIALOG_BASE_QSS + f"""
@@ -20749,17 +21668,17 @@ class RecordingExportDialog(QDialog):
         bottom_w = QWidget()
         bottom_w.setObjectName("codexBottomBar")
         btn_bar = QHBoxLayout(bottom_w)
-        btn_bar.setContentsMargins(20, 12, 20, 12)
-        btn_bar.setSpacing(10)
+        btn_bar.setContentsMargins(18, 12, 18, 12)
+        btn_bar.setSpacing(8)
 
-        self.btn_save_mp4 = QPushButton("保存为 MP4")
+        self.btn_save_mp4 = QPushButton("保存 MP4")
         self.btn_save_mp4.setObjectName("codexPrimaryBtn")
         self.btn_save_mp4.setFixedHeight(34)
         self.btn_save_mp4.setCursor(Qt.PointingHandCursor)
         self.btn_save_mp4.clicked.connect(self.save_as_mp4)
         btn_bar.addWidget(self.btn_save_mp4)
 
-        self.btn_save_gif = QPushButton("导出 GIF 动图")
+        self.btn_save_gif = QPushButton("导出 GIF")
         self.btn_save_gif.setObjectName("codexSecondaryBtn")
         self.btn_save_gif.setFixedHeight(34)
         self.btn_save_gif.setCursor(Qt.PointingHandCursor)
@@ -20772,6 +21691,27 @@ class RecordingExportDialog(QDialog):
         self.btn_copy_gif.setCursor(Qt.PointingHandCursor)
         self.btn_copy_gif.clicked.connect(self.copy_gif_to_clipboard)
         btn_bar.addWidget(self.btn_copy_gif)
+
+        self.btn_pin_video = QPushButton("贴图播放")
+        self.btn_pin_video.setObjectName("codexSecondaryBtn")
+        self.btn_pin_video.setFixedHeight(34)
+        self.btn_pin_video.setCursor(Qt.PointingHandCursor)
+        self.btn_pin_video.clicked.connect(self.pin_video_to_desktop)
+        btn_bar.addWidget(self.btn_pin_video)
+
+        self.btn_to_drawer = QPushButton("收入抽屉")
+        self.btn_to_drawer.setObjectName("codexSecondaryBtn")
+        self.btn_to_drawer.setFixedHeight(34)
+        self.btn_to_drawer.setCursor(Qt.PointingHandCursor)
+        self.btn_to_drawer.clicked.connect(self.save_video_to_drawer)
+        btn_bar.addWidget(self.btn_to_drawer)
+
+        self.btn_share_qr = QPushButton("扫码传手机")
+        self.btn_share_qr.setObjectName("codexSecondaryBtn")
+        self.btn_share_qr.setFixedHeight(34)
+        self.btn_share_qr.setCursor(Qt.PointingHandCursor)
+        self.btn_share_qr.clicked.connect(self.share_video_qr)
+        btn_bar.addWidget(self.btn_share_qr)
 
         btn_bar.addStretch()
 
@@ -20812,10 +21752,10 @@ class RecordingExportDialog(QDialog):
                 up = min(580 / vw, max_stage_h / vh)
                 stage_w = int(round(vw * up))
                 stage_h = int(round(vh * up))
-            dlg_w = max(620, stage_w + chrome_w)
-            dlg_h = max(440, stage_h + chrome_h)
+            dlg_w = max(720, stage_w + chrome_w)
+            dlg_h = max(460, stage_h + chrome_h)
         else:
-            dlg_w, dlg_h = 720, 580
+            dlg_w, dlg_h = 740, 580
 
         self.resize(min(dlg_w, int(avail.width() * 0.90)), min(dlg_h, int(avail.height() * 0.90)))
 
@@ -20988,7 +21928,7 @@ class RecordingExportDialog(QDialog):
         if busy and status_text:
             self.btn_save_gif.setText(status_text)
         else:
-            self.btn_save_gif.setText("导出 GIF 动图")
+            self.btn_save_gif.setText("导出 GIF")
 
     def _run_gif_export_async(self, on_ready):
         """在后台线程生成 GIF（已有缓存则直接回调），防止阻塞预览窗口 UI。"""
@@ -21065,6 +22005,42 @@ class RecordingExportDialog(QDialog):
                 QMessageBox.critical(self, "复制失败", f"复制到剪贴板失败: {e}")
 
         self._run_gif_export_async(_after_gif)
+
+    def pin_video_to_desktop(self):
+        if not self.video_path or not os.path.isfile(self.video_path):
+            QMessageBox.warning(self, "无法贴图", "未找到录屏视频文件。")
+            return
+        if self.main_app_ref and hasattr(self.main_app_ref, "create_video_pin_window"):
+            vp = self.main_app_ref.create_video_pin_window(self.video_path, stage_copy=True)
+            if vp is not None:
+                self.close()
+        else:
+            try:
+                vp = VideoPinWindow(self.video_path, main_app_ref=None, owns_file=False)
+                _ACTIVE_QR_DIALOGS.append(vp)
+                self.close()
+            except Exception as e:
+                QMessageBox.warning(self, "无法贴图", f"创建视频贴图失败：{e}")
+
+    def save_video_to_drawer(self):
+        if not self.video_path or not os.path.isfile(self.video_path):
+            QMessageBox.warning(self, "无法存入", "未找到录屏视频文件。")
+            return
+        drawer = getattr(self.main_app_ref, "pin_drawer", None) if self.main_app_ref else None
+        if drawer is None:
+            QMessageBox.warning(self, "无法存入", "当前未初始化贴图抽屉。")
+            return
+        if not drawer.drawer_enabled:
+            drawer.set_feature_enabled(True)
+            save_settings({"drawer_hover_enabled": True})
+        if drawer.add_video_file(self.video_path, keep_open_ms=1000):
+            QMessageBox.information(self, "已收入抽屉", "录屏视频已复制到右侧贴图抽屉中，双击卡片即可置顶播放。")
+
+    def share_video_qr(self):
+        if not self.video_path or not os.path.isfile(self.video_path):
+            QMessageBox.warning(self, "无法传输", "未找到录屏视频文件。")
+            return
+        open_video_share_qr_dialog(self.video_path, parent=self)
 
     def closeEvent(self, event):
         self._dialog_closed = True
@@ -21800,6 +22776,8 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             for pw in list(self.pinned_windows):
                 try:
                     if pw is not None and pw.isVisible():
+                        if hasattr(pw, "pause_for_boss_hide"):
+                            pw.pause_for_boss_hide()
                         pw._boss_hidden = True
                         pw.hide()
                         hidden_list.append(pw)
@@ -21830,6 +22808,8 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
                             self.pinned_windows.append(pw)
                         pw.show()
                         pw.raise_()
+                        if hasattr(pw, "resume_after_boss_show"):
+                            pw.resume_after_boss_show()
                 except RuntimeError:
                     pass
             self._boss_hidden_pins = []
@@ -21901,26 +22881,40 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
         if not drawer.drawer_enabled:
             drawer.set_feature_enabled(True)
             save_settings({"drawer_hover_enabled": True})
-        targets = []
+        img_targets = []
+        vid_targets = []
         for pw in list(self.pinned_windows):
             try:
-                if pw is not None and pw.pixmap and not pw.pixmap.isNull():
-                    targets.append((pw, pw.pixmap))
+                if pw is None:
+                    continue
+                if getattr(pw, "is_video_pin", False):
+                    vid_targets.append(pw)
+                elif pw.pixmap and not pw.pixmap.isNull():
+                    img_targets.append((pw, pw.pixmap))
             except RuntimeError:
                 pass
-        if not targets:
+        if not img_targets and not vid_targets:
             return
-        inserted = drawer._insert_pixmaps([p for _, p in targets], keep_open_ms=900)
-        if inserted != len(targets):
-            return
-        for pw, _ in targets:
+        moved_count = 0
+        if img_targets:
+            inserted = drawer._insert_pixmaps([p for _, p in img_targets], keep_open_ms=900)
+            if inserted == len(img_targets):
+                for pw, _ in img_targets:
+                    try:
+                        pw._dropped_to_drawer = True
+                        pw.close()
+                        moved_count += 1
+                    except RuntimeError:
+                        pass
+        for vpw in vid_targets:
             try:
-                pw._dropped_to_drawer = True
-                pw.close()
+                if drawer.add_video_pin_directly(vpw):
+                    moved_count += 1
             except RuntimeError:
                 pass
-        self._batch_drawer_toast = PinToast(f"🗄️ 已将 {len(targets)} 张贴图全部收入抽屉", pinned=True)
-        self._batch_drawer_toast.show()
+        if moved_count > 0:
+            self._batch_drawer_toast = PinToast(f"🗄️ 已将 {moved_count} 项贴图收入抽屉", pinned=True)
+            self._batch_drawer_toast.show()
 
     def close_all_pins(self):
         """关闭全部当前显示的桌面贴图（记录仍可按 F3 找回）。"""
@@ -23754,7 +24748,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
 
         try:
             logging.info("正在打开录制导出预览窗口: %s", video_path)
-            dialog = RecordingExportDialog(info, parent=None)
+            dialog = RecordingExportDialog(info, parent=None, main_app_ref=self)
             exec_dialog_nonmodal(dialog)
         except Exception as e:
             logging.error("打开 RecordingExportDialog 异常: %s", e, exc_info=True)
@@ -25148,6 +26142,52 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
                     pass
         self.capture_history = kept
 
+    def create_video_pin_window(self, video_path, initial_pos=None, zoom_factor=1.0, stage_copy=True):
+        """创建置顶悬浮视频贴图窗口（默认先硬链/拷贝到独立工作文件，避免源抽屉删除或导出窗关闭造成句柄冲突）。"""
+        if self.parent_tool is not None:
+            return self.root_tool.create_video_pin_window(
+                video_path, initial_pos=initial_pos, zoom_factor=zoom_factor, stage_copy=stage_copy
+            )
+        if not video_path or not os.path.isfile(video_path):
+            return None
+        play_path = os.path.abspath(video_path)
+        owns_file = False
+        if stage_copy:
+            try:
+                os.makedirs(REC_TEMP_FOLDER, exist_ok=True)
+                ext = os.path.splitext(play_path)[1].lower() or ".mp4"
+                staged = os.path.join(
+                    REC_TEMP_FOLDER,
+                    f"pin_vid_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}{ext}",
+                )
+                try:
+                    os.link(play_path, staged)
+                except OSError:
+                    shutil.copyfile(play_path, staged)
+                play_path = staged
+                owns_file = True
+            except Exception as e:
+                logging.error("准备视频贴图工作副本失败: %s", e, exc_info=True)
+                return None
+        try:
+            new_vpin = VideoPinWindow(
+                play_path,
+                main_app_ref=self,
+                initial_pos=initial_pos,
+                zoom_factor=zoom_factor,
+                owns_file=owns_file,
+            )
+            self.pinned_windows.append(new_vpin)
+            return new_vpin
+        except Exception as e:
+            logging.error("创建视频贴图窗口失败: %s", e, exc_info=True)
+            if owns_file and os.path.isfile(play_path):
+                try:
+                    os.remove(play_path)
+                except OSError:
+                    pass
+            return None
+
     def create_pinned_window(self, pixmap, initial_pos=None, zoom_factor=1.0, ocr_doc=None):
         """创建贴图窗口并注册到历史与活跃贴图列表"""
         if self.parent_tool is not None:
@@ -25172,6 +26212,9 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
                 self.pinned_windows.remove(pin_window)
         except ValueError:
             pass
+
+        if getattr(pin_window, "is_video_pin", False):
+            return
 
         if getattr(pin_window, '_history_purged', False):
             return
