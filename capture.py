@@ -31,6 +31,9 @@ import re
 import json
 import difflib
 import hashlib
+import html
+import secrets
+import socket
 import threading
 import unicodedata
 import uuid
@@ -124,7 +127,8 @@ from PyQt5.QtWidgets import (QApplication, QWidget, QPushButton, QHBoxLayout, QV
                              QAbstractSpinBox)
 from PyQt5.QtCore import (Qt, QRect, QPoint, QSize, QThread, pyqtSignal, QSharedMemory, QTimer,
                           QAbstractNativeEventFilter, QObject, QUrl, QMimeData, QPointF, QRectF,
-                          QPropertyAnimation, QEasingCurve, pyqtProperty, QEvent, QEventLoop)
+                          QPropertyAnimation, QEasingCurve, pyqtProperty, QEvent, QEventLoop,
+                          QBuffer, QIODevice)
 from PyQt5.QtGui import (QPainter, QColor, QPen, QImage, QPixmap, QFont, QFontDatabase, QBrush, QWheelEvent,
                          QIcon, QCursor, QPainterPath, QPainterPathStroker, QFontMetrics, QFontMetricsF, QRegion,
                          QKeySequence, QLinearGradient, QTextDocument, QTextOption, QAbstractTextDocumentLayout,
@@ -214,7 +218,7 @@ from frosted_ui import FrostedBarWidget, FrostedTrayMenu, create_frosted_pixmap
 # ==========================================
 # 应用版本与在线更新
 # ==========================================
-APP_VERSION = "1.6.3"
+APP_VERSION = "1.6.4"
 GITHUB_REPO = "johnwyatt041-commits/Capturer"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -564,6 +568,7 @@ _SECRET_SETTINGS_KEYS = (
     "deepseek_api_key",
     "gemini_api_key",
     "openai_api_key",
+    "share_server_token",
 )
 _DPAPI_PREFIX = "dpapi:"
 _LAST_SETTINGS_SAVE_ERROR = ""
@@ -771,6 +776,8 @@ def _default_settings_dict():
         "save_format": "png",
         "save_quality": 95,
         "show_mode_hints": True,
+        "share_server_url": "",
+        "share_server_token": "",
         "auto_check_update": True,
         "last_update_check": 0,
         "skipped_version": "",
@@ -4799,6 +4806,701 @@ _ACTIVE_QR_DIALOGS = []
 def open_text_qr_dialog(text, parent=None, main_app_ref=None):
     """打开文字转二维码窗口（非模态），统一供划词、OCR 结果窗与文本抽屉调用。"""
     dlg = QrCodeDialog(initial_text=text, parent=parent, main_app_ref=main_app_ref)
+    _ACTIVE_QR_DIALOGS.append(dlg)
+    dlg.finished.connect(lambda _r, _d=dlg: _ACTIVE_QR_DIALOGS.remove(_d) if _d in _ACTIVE_QR_DIALOGS else None)
+    return exec_dialog_nonmodal(dlg)
+
+
+# ==========================================
+# 图片扫码传输（局域网直连 + 个人服务器中转双模式）
+# ==========================================
+def _ipv4_priority_key(ip: str):
+    """优先把真实局域网 IP（192.168.* / 10.*）排前面，把 VPN/虚拟网卡/链路本地排后面。"""
+    if ip.startswith("192.168."):
+        return (0, ip)
+    if ip.startswith("10."):
+        return (1, ip)
+    if ip.startswith("172."):
+        parts = ip.split(".")
+        try:
+            second = int(parts[1])
+            if 16 <= second <= 31:
+                return (2, ip)
+        except Exception:
+            pass
+    if ip.startswith(("100.", "198.18.", "198.19.")):
+        return (4, ip)
+    if ip.startswith("169.254."):
+        return (5, ip)
+    return (3, ip)
+
+
+def detect_lan_ipv4_candidates():
+    """探测本机可用的非回环 IPv4 地址列表（按真实局域网优先级排序）。"""
+    found = []
+    primary = ""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            primary = s.getsockname()[0]
+        finally:
+            s.close()
+    except Exception:
+        primary = ""
+    if primary and not primary.startswith("127."):
+        found.append(primary)
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = str(info[4][0] or "").strip()
+            if ip and not ip.startswith("127.") and ip not in found:
+                found.append(ip)
+    except Exception:
+        pass
+    if not found:
+        return ["127.0.0.1"]
+    # 若默认出口不是虚拟/VPN 地址则置顶，其余按局域网优先级排
+    rest = sorted([ip for ip in found if ip != primary], key=_ipv4_priority_key)
+    if primary and _ipv4_priority_key(primary)[0] <= 2:
+        return [primary] + rest
+    return sorted(found, key=_ipv4_priority_key)
+
+
+def _pixmap_to_png_bytes(pixmap: QPixmap) -> bytes:
+    """在内存中把 QPixmap 编码为无损 PNG 字节串（不写磁盘临时文件）。"""
+    if pixmap is None or pixmap.isNull():
+        return b""
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    ok = pixmap.save(buf, "PNG")
+    data = bytes(buf.data()) if ok else b""
+    buf.close()
+    return data
+
+
+def _render_lan_preview_html(img_href: str, dl_href: str, size_bytes: int) -> bytes:
+    size_kb = max(1, int(round(size_bytes / 1024.0)))
+    size_txt = f"{size_kb / 1024.0:.2f} MB" if size_kb >= 1024 else f"{size_kb} KB"
+    safe_img = html.escape(img_href, quote=True)
+    safe_dl = html.escape(dl_href, quote=True)
+    doc = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=4">
+<meta name="robots" content="noindex,nofollow">
+<title>Capture 局域网收图</title>
+<style>
+  body{{margin:0;background:#f3f3f3;color:#1b1b1b;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;display:flex;flex-direction:column;align-items:center;padding:16px 14px 28px;box-sizing:border-box;}}
+  .card{{width:100%;max-width:720px;background:#fff;border:1px solid #e5e5e5;border-radius:10px;padding:12px;box-sizing:border-box;text-align:center;}}
+  img{{max-width:100%;height:auto;border-radius:6px;display:block;margin:0 auto;}}
+  .bar{{display:flex;gap:10px;justify-content:center;align-items:center;margin-top:14px;}}
+  a.btn{{background:#005fb8;color:#fff;text-decoration:none;padding:10px 20px;border-radius:6px;font-size:15px;font-weight:600;}}
+  .meta{{margin-top:10px;color:#5c5c5c;font-size:13px;}}
+</style>
+</head>
+<body>
+  <div class="card">
+    <img src="{safe_img}" alt="Capture Image">
+    <div class="bar"><a class="btn" href="{safe_dl}" download>保存原图 ({size_txt})</a></div>
+    <div class="meta">局域网直连传输 · 微信内可长按上方图片保存 · 关闭电脑弹窗即停服</div>
+  </div>
+</body>
+</html>"""
+    return doc.encode("utf-8")
+
+
+class LanImageShareServer:
+    """极简纯内存局域网临时 HTTP 传图服务，使用随机端口与一次性路径 Token，关闭即释放。"""
+
+    def __init__(self, png_bytes: bytes, filename: str = "capture.png", bind_host: str = "0.0.0.0"):
+        self.png_bytes = bytes(png_bytes or b"")
+        self.filename = (filename or "capture.png").replace('"', "")
+        self.bind_host = bind_host
+        self.token = secrets.token_urlsafe(16)
+        self._httpd = None
+        self._thread = None
+        self.port = 0
+
+    def start(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        raw_data = self.png_bytes
+        expected_tok = self.token
+        fname = self.filename
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _sec_headers(self):
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("X-Robots-Tag", "noindex, nofollow")
+                self.send_header("X-Content-Type-Options", "nosniff")
+
+            def do_HEAD(self):
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == f"/i/{expected_tok}":
+                    self.send_response(200)
+                    self._sec_headers()
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(raw_data)))
+                    self.end_headers()
+                elif parsed.path == f"/v/{expected_tok}":
+                    self.send_response(200)
+                    self._sec_headers()
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == f"/v/{expected_tok}":
+                    page = _render_lan_preview_html(
+                        img_href=f"/i/{expected_tok}",
+                        dl_href=f"/i/{expected_tok}?download=1",
+                        size_bytes=len(raw_data),
+                    )
+                    self.send_response(200)
+                    self._sec_headers()
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(page)))
+                    self.end_headers()
+                    self.wfile.write(page)
+                    return
+                if parsed.path == f"/i/{expected_tok}":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    self.send_response(200)
+                    self._sec_headers()
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(raw_data)))
+                    if qs.get("download") == ["1"]:
+                        self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.end_headers()
+                    self.wfile.write(raw_data)
+                    return
+                self.send_response(404)
+                self._sec_headers()
+                self.end_headers()
+
+        self._httpd = ThreadingHTTPServer((self.bind_host, 0), _Handler)
+        self._httpd.daemon_threads = True
+        self.port = int(self._httpd.server_address[1])
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+        return self.port
+
+    def url_for_ip(self, ip: str) -> str:
+        return f"http://{ip}:{self.port}/v/{self.token}"
+
+    def stop(self):
+        httpd = self._httpd
+        self._httpd = None
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+            try:
+                httpd.server_close()
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self._thread = None
+
+
+def upload_image_to_share_server(png_bytes: bytes, server_url: str, upload_token: str,
+                                 filename: str = "capture.png", timeout: float = 20.0):
+    """上传图片至用户自建中转服务器（严格校验 HTTPS/本机白名单 + Bearer Token 鉴权）。"""
+    ok_u, clean_url = validate_custom_api_url(server_url)
+    if not ok_u:
+        raise ValueError(clean_url)
+    tok = str(upload_token or "").strip()
+    if not tok:
+        raise ValueError("请先在「系统设置 → 通用与保存」中填写中转服务器上传密钥 (Token)。")
+    if not png_bytes:
+        raise ValueError("图片数据为空。")
+    endpoint = clean_url.rstrip("/") + "/upload"
+    req = urllib.request.Request(
+        endpoint,
+        data=png_bytes,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "Content-Type": "image/png",
+            "X-Filename": os.path.basename(filename or "capture.png"),
+            "User-Agent": f"Capture/{APP_VERSION}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise RuntimeError("上传密钥 (Token) 无效，请检查设置中的密钥是否与服务器一致 (HTTP 401)。")
+        if e.code == 413:
+            raise RuntimeError("图片体积超过服务器限制 (HTTP 413)。")
+        raise RuntimeError(f"服务器返回错误 HTTP {e.code}")
+    except Exception as e:
+        raise RuntimeError(f"连接中转服务器失败：{e}")
+
+    share_url = str(body.get("url") or "").strip()
+    share_token = str(body.get("token") or "").strip()
+    if not share_url or not share_token:
+        raise RuntimeError("服务器返回格式异常（缺少 url 或 token）。")
+    return {
+        "url": share_url,
+        "token": share_token,
+        "expires_in": int(body.get("expires_in") or 300),
+        "post_access_ttl": int(body.get("post_access_ttl") or 60),
+    }
+
+
+def delete_from_share_server(server_url: str, share_token: str, upload_token: str, timeout: float = 5.0) -> bool:
+    """通知自建中转服务器立即从内存销毁指定图片。"""
+    ok_u, clean_url = validate_custom_api_url(server_url)
+    if not ok_u or not share_token or not upload_token:
+        return False
+    endpoint = clean_url.rstrip("/") + f"/i/{urllib.parse.quote(str(share_token), safe='')}"
+    req = urllib.request.Request(
+        endpoint,
+        method="DELETE",
+        headers={
+            "Authorization": f"Bearer {str(upload_token).strip()}",
+            "User-Agent": f"Capture/{APP_VERSION}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+class _ShareUploadWorker(QThread):
+    succeeded = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(self, png_bytes, server_url, upload_token, filename, parent=None):
+        super().__init__(parent)
+        self._png = png_bytes
+        self._url = server_url
+        self._tok = upload_token
+        self._fn = filename
+
+    def run(self):
+        try:
+            res = upload_image_to_share_server(self._png, self._url, self._tok, filename=self._fn)
+            self.succeeded.emit(res)
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class ImageShareQrDialog(QDialog):
+    """WinUI 3 / Fluent 2 双模式扫码传图弹窗：默认局域网直连（零上传），可选个人服务器跨网中转（阅后即焚）。"""
+
+    def __init__(self, pixmap: QPixmap, parent=None):
+        super().__init__(parent)
+        self._png_bytes = _pixmap_to_png_bytes(pixmap)
+        self._img_w = pixmap.width() if (pixmap and not pixmap.isNull()) else 0
+        self._img_h = pixmap.height() if (pixmap and not pixmap.isNull()) else 0
+        self._filename = f"Capture_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        self._lan_server = None
+        self._lan_ips = detect_lan_ipv4_candidates()
+        self._current_url = ""
+        self._qr_pixmap = None
+        self._remote_token = ""
+        self._remote_server_url = ""
+        self._remote_upload_token = ""
+        self._upload_worker = None
+        self._cleaned_up = False
+
+        self.setWindowTitle("扫码传图 - Capture")
+        self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
+        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
+        self.resize(410, 520)
+        self.setMinimumSize(380, 480)
+        self.setStyleSheet(f"""
+            QDialog {{
+                background: #F3F3F3;
+                color: #1B1B1B;
+                font-family: {CODEX_FONT_FAMILY};
+            }}
+            QFrame#shareCard {{
+                background: #FFFFFF;
+                border: 1px solid #E5E5E5;
+                border-radius: 8px;
+            }}
+            QPushButton#modeTab {{
+                background: #FFFFFF;
+                color: #1B1B1B;
+                border: 1px solid #E5E5E5;
+                border-bottom: 1px solid #C5C5C5;
+                border-radius: 4px;
+                height: 32px;
+                font-size: 12.5px;
+                padding: 0 10px;
+            }}
+            QPushButton#modeTab:hover {{ background: #F6F6F6; }}
+            QPushButton#modeTab:checked {{
+                background: #005FB8;
+                color: #FFFFFF;
+                border: 1px solid #005FB8;
+                border-bottom: 1px solid #003E73;
+                font-weight: 600;
+            }}
+            QPushButton#sharePrimary {{
+                background: #005FB8;
+                color: #FFFFFF;
+                border: 1px solid #005FB8;
+                border-bottom: 1px solid #003E73;
+                border-radius: 4px;
+                height: 32px;
+                padding: 0 14px;
+                font-size: 12.5px;
+                font-weight: 600;
+            }}
+            QPushButton#sharePrimary:hover {{ background: #196FBF; border-color: #196FBF; }}
+            QPushButton#sharePrimary:disabled {{ background: #C5C5C5; border-color: #C5C5C5; }}
+            QPushButton#shareSecondary {{
+                background: #FFFFFF;
+                color: #1B1B1B;
+                border: 1px solid #E5E5E5;
+                border-bottom: 1px solid #C5C5C5;
+                border-radius: 4px;
+                height: 32px;
+                padding: 0 12px;
+                font-size: 12.5px;
+            }}
+            QPushButton#shareSecondary:hover {{ background: #F6F6F6; }}
+            QPushButton#shareSecondary:disabled {{ color: #A0A0A0; background: #F9F9F9; }}
+            QPushButton#shareDanger {{
+                background: #FFFFFF;
+                color: #C42B1C;
+                border: 1px solid #E5E5E5;
+                border-bottom: 1px solid #C5C5C5;
+                border-radius: 4px;
+                height: 32px;
+                padding: 0 12px;
+                font-size: 12.5px;
+            }}
+            QPushButton#shareDanger:hover {{ background: #FDE7E9; border-color: #F1BCB9; }}
+            QComboBox {{
+                background: #FFFFFF;
+                color: #1B1B1B;
+                border: 1px solid #E5E5E5;
+                border-bottom: 1px solid #C5C5C5;
+                border-radius: 4px;
+                padding: 3px 26px 3px 10px;
+                font-size: 12px;
+                min-height: 24px;
+            }}
+            QComboBox::drop-down {{
+                border: none;
+                width: 24px;
+                background: transparent;
+            }}
+            QComboBox::down-arrow {{
+                width: 0px;
+                height: 0px;
+                border: none;
+            }}
+            QComboBox QAbstractItemView {{
+                background: #FFFFFF;
+                color: #1B1B1B;
+                border: 1px solid #E5E5E5;
+                border-radius: 6px;
+                padding: 4px;
+                selection-background-color: #F0F0F0;
+                selection-color: #1B1B1B;
+                outline: none;
+            }}
+        """)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        # 顶部双模式切换
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        self.btn_mode_lan = QPushButton("局域网扫码（同 Wi-Fi）")
+        self.btn_mode_lan.setObjectName("modeTab")
+        self.btn_mode_lan.setCheckable(True)
+        self.btn_mode_lan.setChecked(True)
+        self.btn_mode_lan.setCursor(Qt.PointingHandCursor)
+        self.btn_mode_lan.clicked.connect(lambda: self._switch_mode("lan"))
+
+        self.btn_mode_relay = QPushButton("我的服务器（跨网络）")
+        self.btn_mode_relay.setObjectName("modeTab")
+        self.btn_mode_relay.setCheckable(True)
+        self.btn_mode_relay.setCursor(Qt.PointingHandCursor)
+        self.btn_mode_relay.clicked.connect(lambda: self._switch_mode("relay"))
+
+        mode_row.addWidget(self.btn_mode_lan, 1)
+        mode_row.addWidget(self.btn_mode_relay, 1)
+        lay.addLayout(mode_row)
+
+        # 二维码主卡片
+        card = QFrame()
+        card.setObjectName("shareCard")
+        card_lay = QVBoxLayout(card)
+        card_lay.setContentsMargins(16, 16, 16, 12)
+        card_lay.setSpacing(8)
+
+        self.qr_label = QLabel()
+        self.qr_label.setAlignment(Qt.AlignCenter)
+        self.qr_label.setFixedHeight(256)
+        self.qr_label.setWordWrap(True)
+        self.qr_label.setStyleSheet("QLabel { background: transparent; color: #5C5C5C; font-size: 12.5px; }")
+        card_lay.addWidget(self.qr_label)
+
+        self.status_label = QLabel("")
+        self.status_label.setAlignment(Qt.AlignCenter)
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet("QLabel { color: #5C5C5C; font-size: 11.5px; background: transparent; }")
+        card_lay.addWidget(self.status_label)
+        lay.addWidget(card)
+
+        # 局域网 IP 选择行
+        self.lan_bar = QWidget()
+        lan_lay = QHBoxLayout(self.lan_bar)
+        lan_lay.setContentsMargins(0, 0, 0, 0)
+        lan_lay.setSpacing(8)
+        lbl_ip = QLabel("本机局域网 IP")
+        lbl_ip.setStyleSheet("color: #5C5C5C; font-size: 12px;")
+        self.combo_ip = CodexComboBox()
+        for ip in self._lan_ips:
+            self.combo_ip.addItem(ip, ip)
+        self.combo_ip.currentIndexChanged.connect(self._refresh_lan_qr)
+        lan_lay.addWidget(lbl_ip)
+        lan_lay.addWidget(self.combo_ip, 1)
+        lay.addWidget(self.lan_bar)
+
+        # 个人服务器控制行
+        self.relay_bar = QWidget()
+        relay_lay = QHBoxLayout(self.relay_bar)
+        relay_lay.setContentsMargins(0, 0, 0, 0)
+        relay_lay.setSpacing(8)
+        self.btn_upload_relay = QPushButton("上传并生成跨网二维码")
+        self.btn_upload_relay.setObjectName("sharePrimary")
+        self.btn_upload_relay.setCursor(Qt.PointingHandCursor)
+        self.btn_upload_relay.clicked.connect(self._start_relay_upload)
+        self.btn_destroy_relay = QPushButton("立即销毁")
+        self.btn_destroy_relay.setObjectName("shareDanger")
+        self.btn_destroy_relay.setCursor(Qt.PointingHandCursor)
+        self.btn_destroy_relay.setVisible(False)
+        self.btn_destroy_relay.clicked.connect(self._destroy_remote_now)
+        relay_lay.addWidget(self.btn_upload_relay, 1)
+        relay_lay.addWidget(self.btn_destroy_relay)
+        self.relay_bar.hide()
+        lay.addWidget(self.relay_bar)
+
+        # 底部操作行
+        foot_row = QHBoxLayout()
+        foot_row.setSpacing(8)
+        self.btn_copy_qr = QPushButton("复制二维码")
+        self.btn_copy_qr.setObjectName("sharePrimary")
+        self.btn_copy_qr.setCursor(Qt.PointingHandCursor)
+        self.btn_copy_qr.clicked.connect(self._copy_qr)
+
+        self.btn_copy_url = QPushButton("复制链接")
+        self.btn_copy_url.setObjectName("shareSecondary")
+        self.btn_copy_url.setCursor(Qt.PointingHandCursor)
+        self.btn_copy_url.clicked.connect(self._copy_url)
+
+        btn_close = QPushButton("关闭")
+        btn_close.setObjectName("shareSecondary")
+        btn_close.setCursor(Qt.PointingHandCursor)
+        btn_close.clicked.connect(self.close)
+
+        foot_row.addWidget(self.btn_copy_qr, 1)
+        foot_row.addWidget(self.btn_copy_url)
+        foot_row.addWidget(btn_close)
+        lay.addLayout(foot_row)
+
+        self._start_lan_server()
+
+    def _size_text(self):
+        kb = max(1, int(round(len(self._png_bytes) / 1024.0)))
+        s = f"{kb / 1024.0:.2f} MB" if kb >= 1024 else f"{kb} KB"
+        return f"{self._img_w}×{self._img_h} px · {s}"
+
+    def _set_qr_url(self, url: str, status: str, empty_text: str = None):
+        self._current_url = url or ""
+        if not self._current_url:
+            self._qr_pixmap = None
+            self.qr_label.setPixmap(QPixmap())
+            if empty_text is not None:
+                self.qr_label.setText(empty_text)
+            self.status_label.setText(status)
+            self.btn_copy_qr.setEnabled(False)
+            self.btn_copy_url.setEnabled(False)
+            return
+        pm = generate_qr_pixmap(self._current_url, target_size=340, border=3)
+        self._qr_pixmap = pm
+        self.qr_label.setText("")
+        self.qr_label.setPixmap(pm.scaled(248, 248, Qt.KeepAspectRatio, Qt.FastTransformation))
+        self.status_label.setText(status)
+        self.btn_copy_qr.setEnabled(True)
+        self.btn_copy_url.setEnabled(True)
+
+    def _start_lan_server(self):
+        if not self._png_bytes:
+            self._set_qr_url("", "图片为空，无法生成传图二维码。")
+            return
+        if self._lan_server is None:
+            try:
+                srv = LanImageShareServer(self._png_bytes, filename=self._filename)
+                srv.start()
+                self._lan_server = srv
+            except Exception as e:
+                self._set_qr_url("", f"启动局域网传图服务失败：{e}")
+                return
+        self._refresh_lan_qr()
+
+    def _refresh_lan_qr(self):
+        if not self.btn_mode_lan.isChecked() or self._lan_server is None:
+            return
+        ip = self.combo_ip.currentData() or self._lan_ips[0]
+        url = self._lan_server.url_for_ip(ip)
+        self._set_qr_url(url, f"同 Wi-Fi 手机扫码即收高清原图（{self._size_text()}）· 关窗自动停服")
+
+    def _switch_mode(self, mode: str):
+        is_lan = (mode == "lan")
+        self.btn_mode_lan.setChecked(is_lan)
+        self.btn_mode_relay.setChecked(not is_lan)
+        self.lan_bar.setVisible(is_lan)
+        self.relay_bar.setVisible(not is_lan)
+        if is_lan:
+            self._start_lan_server()
+            return
+        if self._remote_token and self._remote_server_url:
+            # 复用当前已上传但尚未销毁的跨网链接
+            url = f"{self._remote_server_url.rstrip('/')}/v/{self._remote_token}"
+            self._set_qr_url(url, f"跨网可扫（{self._size_text()}）· 首次打开后 60 秒或关窗即从内存销毁")
+            self.btn_destroy_relay.setVisible(True)
+            return
+        cfg = load_settings()
+        s_url = str(cfg.get("share_server_url") or "").strip()
+        s_tok = str(cfg.get("share_server_token") or "").strip()
+        if not s_url or not s_tok:
+            self._set_qr_url(
+                "",
+                "配置后可跨网络扫码收图（纯内存暂存，首次访问 60 秒或关窗即删）",
+                empty_text="尚未配置个人中转服务器\n\n请到「系统设置 → 通用与保存」填写\n中转服务器地址 (HTTPS) 与上传密钥",
+            )
+            self.btn_upload_relay.setEnabled(False)
+        else:
+            self._set_qr_url(
+                "",
+                f"目标服务器：{s_url} · {self._size_text()}",
+                empty_text="点击下方按钮后才会上传到你的服务器\n（首次打开 60 秒后自动销毁，关闭本窗口立即销毁）",
+            )
+            self.btn_upload_relay.setEnabled(True)
+        self.btn_destroy_relay.setVisible(False)
+
+    def _start_relay_upload(self):
+        cfg = load_settings()
+        s_url = str(cfg.get("share_server_url") or "").strip()
+        s_tok = str(cfg.get("share_server_token") or "").strip()
+        if not s_url or not s_tok:
+            QMessageBox.information(self, "未配置服务器", "请先在「系统设置 → 通用与保存」配置中转服务器地址与上传密钥。")
+            return
+        self.btn_upload_relay.setEnabled(False)
+        self.btn_upload_relay.setText("正在上传...")
+        self.status_label.setText("正在上传到个人服务器...")
+        w = _ShareUploadWorker(self._png_bytes, s_url, s_tok, self._filename, parent=self)
+        self._upload_worker = w
+
+        def _on_ok(res, _w=w, _u=s_url, _t=s_tok):
+            if self._cleaned_up or self._upload_worker is not _w:
+                # 窗口在上传途中已关闭：立即远程销毁，避免孤儿图片残留
+                threading.Thread(
+                    target=delete_from_share_server,
+                    args=(_u, res.get("token", ""), _t),
+                    daemon=True,
+                ).start()
+                return
+            self._upload_worker = None
+            self._remote_token = res["token"]
+            self._remote_server_url = _u
+            self._remote_upload_token = _t
+            self.btn_upload_relay.setText("重新上传")
+            self.btn_upload_relay.setEnabled(True)
+            self.btn_destroy_relay.setVisible(True)
+            if self.btn_mode_relay.isChecked():
+                self._set_qr_url(
+                    res["url"],
+                    f"跨网可扫（{self._size_text()}）· 首次访问后 {res['post_access_ttl']} 秒或关窗即销毁",
+                )
+
+        def _on_err(msg, _w=w):
+            if self._cleaned_up or self._upload_worker is not _w:
+                return
+            self._upload_worker = None
+            self.btn_upload_relay.setText("上传并生成跨网二维码")
+            self.btn_upload_relay.setEnabled(True)
+            self._set_qr_url("", "未生成跨网链接，可重试或切回局域网模式", empty_text=f"上传失败\n{msg}")
+
+        w.succeeded.connect(_on_ok)
+        w.failed.connect(_on_err)
+        w.start()
+
+    def _destroy_remote_now(self):
+        tok, s_url, u_tok = self._remote_token, self._remote_server_url, self._remote_upload_token
+        self._remote_token = ""
+        self.btn_destroy_relay.setVisible(False)
+        if tok and s_url and u_tok:
+            threading.Thread(target=delete_from_share_server, args=(s_url, tok, u_tok), daemon=True).start()
+        if self.btn_mode_relay.isChecked():
+            self._set_qr_url("", "原二维码已失效，可重新上传或关闭窗口", empty_text="已通知服务器从内存销毁该图片")
+
+    def _copy_qr(self):
+        if self._qr_pixmap and not self._qr_pixmap.isNull():
+            QApplication.clipboard().setPixmap(self._qr_pixmap)
+            self.btn_copy_qr.setText("已复制")
+            QTimer.singleShot(1400, lambda: self.btn_copy_qr.setText("复制二维码"))
+
+    def _copy_url(self):
+        if self._current_url:
+            QApplication.clipboard().setText(self._current_url)
+            self.btn_copy_url.setText("已复制")
+            QTimer.singleShot(1400, lambda: self.btn_copy_url.setText("复制链接"))
+
+    def _cleanup_resources(self):
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        if self._lan_server is not None:
+            try:
+                self._lan_server.stop()
+            except Exception:
+                pass
+            self._lan_server = None
+        if self._remote_token and self._remote_server_url and self._remote_upload_token:
+            tok, s_url, u_tok = self._remote_token, self._remote_server_url, self._remote_upload_token
+            self._remote_token = ""
+            threading.Thread(target=delete_from_share_server, args=(s_url, tok, u_tok), daemon=True).start()
+
+    def done(self, result):
+        self._cleanup_resources()
+        super().done(result)
+
+    def closeEvent(self, event):
+        self._cleanup_resources()
+        super().closeEvent(event)
+
+
+def open_image_share_qr_dialog(pixmap: QPixmap, parent=None):
+    """打开双模式扫码传图弹窗（默认局域网直连，不上传外网）。"""
+    if pixmap is None or pixmap.isNull():
+        return None
+    dlg = ImageShareQrDialog(pixmap, parent=parent)
     _ACTIVE_QR_DIALOGS.append(dlg)
     dlg.finished.connect(lambda _r, _d=dlg: _ACTIVE_QR_DIALOGS.remove(_d) if _d in _ACTIVE_QR_DIALOGS else None)
     return exec_dialog_nonmodal(dlg)
@@ -13053,6 +13755,7 @@ class PinnedWindow(QWidget):
         silent_ocr_action = menu.addAction("⚡ 静默识别文字并复制")
         ocr_action = menu.addAction("🔤 OCR 识别与翻译 (F2)")
         qr_action = menu.addAction("🔲 识别二维码 / 条码")
+        share_qr_action = menu.addAction("📲 扫码传图 (二维码)")
         edit_action = menu.addAction("🛠 编辑标注")
         menu.addSeparator()
         copy_img_action = menu.addAction("📋 复制图片 (Ctrl+C)")
@@ -13092,6 +13795,8 @@ class PinnedWindow(QWidget):
             self.trigger_ocr()
         elif action == qr_action:
             self.scan_codes()
+        elif action == share_qr_action:
+            open_image_share_qr_dialog(self.pixmap, parent=None)
         elif action == edit_action and self.main_app_ref:
             active_ed = getattr(self, "_active_editor", None)
             if active_ed is not None and active_ed.isVisible():
@@ -15403,6 +16108,7 @@ class ImageEditorDialog(QDialog):
         self.btn_history = QPushButton("历史")
         self.btn_settings = QPushButton("设置")
         self.btn_pin = QPushButton("贴图")
+        self.btn_share_qr = QPushButton("传图")
         self.btn_copy = QPushButton("复制")
         self.btn_save = QPushButton("保存")
         self.btn_close = QPushButton("关闭")
@@ -15501,6 +16207,7 @@ class ImageEditorDialog(QDialog):
 
         for btn, icon_name, obj_name, tip, slot in [
             (self.btn_pin, "pin", "codexSecondaryBtn", "固定到桌面贴图", self.pin_to_screen),
+            (self.btn_share_qr, None, "codexSecondaryBtn", "生成二维码扫码传图（局域网 / 个人服务器）", self.share_image_qr),
             (self.btn_save, "save", "codexSecondaryBtn", "保存图片到本地", self.save_image),
             (self.btn_copy, "copy", "codexPrimaryBtn", "复制到剪贴板 (Ctrl+C)", self.copy_to_clipboard),
             (self.btn_close, None, "codexGhostBtn", "关闭窗口 (Esc)", self.close),
@@ -15610,6 +16317,12 @@ class ImageEditorDialog(QDialog):
         QApplication.clipboard().setText(codes[0]["text"])
         dlg = OcrResultDialog("", self, detected_codes=codes, source_image=final_img.toImage())
         exec_dialog_nonmodal(dlg)
+
+    def share_image_qr(self):
+        self._prepare_final_snapshot()
+        final_img = self.get_final_static_image()
+        if final_img is not None and not final_img.isNull():
+            open_image_share_qr_dialog(final_img, parent=self)
 
     def translate_full_image(self):
         if self._ocr_busy:
@@ -18356,6 +19069,16 @@ class SettingsDialog(QDialog):
         self.cb_pin_border = CodexSwitch()
         card_ux.add_row("显示贴图边框", "", self.cb_pin_border)
         p1_lay.addWidget(card_ux)
+
+        self._add_section_label(p1_lay, "跨网扫码传图服务器（可选）")
+        card_share = CodexCard()
+        self.input_share_server_url = QLineEdit()
+        self.input_share_server_url.setFixedWidth(275)
+        self.input_share_server_url.setPlaceholderText("例如 https://你的域名/share (留空仅用局域网)")
+        card_share.add_row("中转服务器地址", "", self.input_share_server_url)
+        share_tok_wrap, self.input_share_server_token = self._make_secret_key_input("填写服务器 SHARE_UPLOAD_TOKEN")
+        card_share.add_row("上传密钥 (Token)", "", share_tok_wrap)
+        p1_lay.addWidget(card_share)
         p1_lay.addStretch(1)
         return p1_scroll
 
@@ -18717,6 +19440,8 @@ class SettingsDialog(QDialog):
         self.cb_text_drawer_remove_on_drop.setChecked(bool(s.get("text_drawer_remove_on_drop", False)))
         self.cb_text_drawer_drag_sync_clipboard.setChecked(bool(s.get("text_drawer_drag_sync_clipboard", False)))
         self.cb_pin_border.setChecked(bool(s.get("pin_border_enabled", False)))
+        self.input_share_server_url.setText(str(s.get("share_server_url", "") or "").strip())
+        self.input_share_server_token.setText(str(s.get("share_server_token", "") or "").strip())
         self.cb_auto_update.setChecked(bool(s.get("auto_check_update", True)))
 
         fmt = s.get("save_format", "png").lower()
@@ -18896,11 +19621,21 @@ class SettingsDialog(QDialog):
                 return
             clean_urls[pid] = res_u
         clean_custom_keys = {pid: key for pid, key in self._ai_custom_keys_buf.items() if key}
+        share_url_raw = self.input_share_server_url.text().strip()
+        clean_share_url = ""
+        if share_url_raw:
+            ok_su, res_su = validate_custom_api_url(share_url_raw)
+            if not ok_su:
+                QMessageBox.warning(self, "中转服务器地址无效", f"跨网扫码传图服务器地址无效：\n{res_su}")
+                return
+            clean_share_url = res_su
         new_settings = {
             "default_save_dir": self.input_save_dir.text().strip(),
             "auto_save_enabled": self.cb_auto_save.isChecked(),
             "auto_start": actual_autostart,
             "show_mode_hints": self.cb_show_mode_hints.isChecked(),
+            "share_server_url": clean_share_url,
+            "share_server_token": self.input_share_server_token.text().strip(),
             "drawer_hover_enabled": self.cb_drawer_hover.isChecked(),
             "text_drawer_enabled": self.cb_text_drawer_enabled.isChecked(),
             "text_drawer_remove_on_drop": self.cb_text_drawer_remove_on_drop.isChecked(),
