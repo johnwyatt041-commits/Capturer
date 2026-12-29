@@ -208,8 +208,10 @@ from pin_drawer import (
     PinDrawerWindow,
     DrawerHoverPreview,
     start_pixmap_file_drag,
+    start_video_file_drag,
     run_toggleable_drag,
     copy_pixmap_as_clipboard_file,
+    export_video_as_drag_file,
     _extract_pixmaps_from_mimedata,
 )
 from text_drawer import TextDrawerWindow
@@ -218,7 +220,7 @@ from frosted_ui import FrostedBarWidget, FrostedTrayMenu, create_frosted_pixmap
 # ==========================================
 # 应用版本与在线更新
 # ==========================================
-APP_VERSION = "1.6.6"
+APP_VERSION = "1.6.7"
 GITHUB_REPO = "johnwyatt041-commits/Capturer"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -20970,6 +20972,9 @@ class VideoPinWindow(QWidget):
         self._dropped_to_drawer = False
         self._is_mini_for_drawer = False
         self._left_dragging = False
+        self._file_drag_armed = False
+        self._suppress_next_context_menu = False
+        self._temp_hidden = False
         self._scrubbing = False
         self._hovered = False
         self.drag_position = QPoint()
@@ -21329,10 +21334,23 @@ class VideoPinWindow(QWidget):
                 if bar_rect.contains(pos):
                     event.accept()
                     return
+            self._normal_size = self.size()
+            self._normal_zoom = self.zoom_factor
+            self._is_mini_for_drawer = False
             self._left_dragging = True
+            self._file_drag_armed = False
+            self._suppress_next_context_menu = False
             self.drag_position = event.globalPos() - self.frameGeometry().topLeft()
             event.accept()
             return
+        elif event.button() == Qt.RightButton:
+            if self._left_dragging and (event.buttons() & Qt.LeftButton):
+                self._file_drag_armed = True
+                self._suppress_next_context_menu = True
+                self.update()
+                event.accept()
+                return
+            self._suppress_next_context_menu = False
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
@@ -21369,6 +21387,17 @@ class VideoPinWindow(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.RightButton:
+            if getattr(self, "_file_drag_armed", False):
+                self._file_drag_armed = False
+                self._suppress_next_context_menu = True
+                self.update()
+                if getattr(self, "_left_dragging", False) and (event.buttons() & Qt.LeftButton):
+                    QTimer.singleShot(0, self._trigger_os_file_drag)
+                event.accept()
+                return
+            return
+
         if event.button() == Qt.LeftButton:
             if self._scrubbing:
                 self._scrubbing = False
@@ -21376,6 +21405,7 @@ class VideoPinWindow(QWidget):
                 return
             if self._left_dragging:
                 self._left_dragging = False
+                self._file_drag_armed = False
                 gpos = event.globalPos()
                 drawer = getattr(self.main_app_ref, "pin_drawer", None) if self.main_app_ref else None
                 if drawer is not None and drawer.on_external_pin_released(self, gpos):
@@ -21391,6 +21421,65 @@ class VideoPinWindow(QWidget):
                 event.accept()
                 return
         super().mouseReleaseEvent(event)
+
+    def _trigger_os_file_drag(self):
+        """在左键拖拽视频贴图过程中点击右键后，进入可右键往复切换的视频文件 / 贴图拖拽。"""
+        if not self.video_path or not os.path.isfile(self.video_path):
+            self._left_dragging = False
+            self._file_drag_armed = False
+            self._suppress_next_context_menu = False
+            return
+
+        had_mini = getattr(self, "_is_mini_for_drawer", False)
+        self._is_mini_for_drawer = False
+        self._left_dragging = False
+        self._file_drag_armed = False
+
+        if had_mini and hasattr(self, "_normal_size") and self._normal_size is not None:
+            self.zoom_factor = getattr(self, "_normal_zoom", self.zoom_factor)
+            self.resize(self._normal_size)
+
+        saved_pos = self.pos()
+        drawer = getattr(self.main_app_ref, "pin_drawer", None) if self.main_app_ref else None
+        if drawer is not None and getattr(drawer, "_is_expanded", False):
+            drawer.retract()
+
+        was_visible = self.isVisible()
+        was_playing = bool(self.is_playing)
+        if was_playing:
+            self.is_playing = False
+            self.play_timer.stop()
+        if was_visible:
+            self._temp_hidden = True
+            self.hide()
+            QApplication.processEvents()
+
+        outcome, drop_pos = "file", None
+        try:
+            outcome, _drag_res, drop_pos = run_toggleable_drag(
+                self,
+                self.pixmap,
+                start_mode="file",
+                copy_to_clipboard=True,
+                file_drag_fn=lambda w, p: start_video_file_drag(w, self.video_path, p, copy_to_clipboard=True),
+            )
+        finally:
+            self._temp_hidden = False
+            self._left_dragging = False
+            self._file_drag_armed = False
+            self._suppress_next_context_menu = False
+            if was_visible and not getattr(self, "_boss_hidden", False) and not getattr(self, "_pin_closed", False):
+                if outcome == "drop_pin" and drop_pos is not None:
+                    saved_pos = QPoint(
+                        max(0, drop_pos.x() - self.width() // 2),
+                        max(0, drop_pos.y() - self.height() // 2),
+                    )
+                self.move(saved_pos)
+                self.show()
+                if was_playing and self.total_frames > 1:
+                    self.is_playing = True
+                    self.play_timer.start()
+                self.update()
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -21446,6 +21535,14 @@ class VideoPinWindow(QWidget):
             super().keyPressEvent(event)
 
     def contextMenuEvent(self, event):
+        if (
+            getattr(self, "_suppress_next_context_menu", False)
+            or getattr(self, "_file_drag_armed", False)
+            or getattr(self, "_left_dragging", False)
+        ):
+            self._suppress_next_context_menu = False
+            event.accept()
+            return
         menu = QMenu(self)
         menu.setStyleSheet(CODEX_MENU_QSS)
         act_drawer = menu.addAction("🗄️ 存入抽屉 (Drawer)")
@@ -21465,6 +21562,7 @@ class VideoPinWindow(QWidget):
 
         menu.addSeparator()
         act_share = menu.addAction("📲 扫码传视频 (二维码)")
+        act_copy_file = menu.addAction("📄 复制为视频文件")
         act_copy_frame = menu.addAction("📸 复制当前帧图片")
         act_save = menu.addAction("💾 另存视频为...")
         act_reset = menu.addAction("⚖️ 1:1 原始大小与重置透明度 (1)")
@@ -21487,6 +21585,13 @@ class VideoPinWindow(QWidget):
             self.set_playback_speed(speed_actions[chosen])
         elif chosen == act_share:
             open_video_share_qr_dialog(self.video_path, parent=None)
+        elif chosen == act_copy_file:
+            staged = export_video_as_drag_file(self.video_path)
+            if staged and os.path.isfile(staged):
+                mime = QMimeData()
+                mime.setUrls([QUrl.fromLocalFile(staged)])
+                QApplication.clipboard().setMimeData(mime)
+                self._show_hud("📄 已复制为视频文件")
         elif chosen == act_copy_frame:
             if not self.pixmap.isNull():
                 QApplication.clipboard().setPixmap(self.pixmap)

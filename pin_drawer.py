@@ -295,8 +295,52 @@ def export_pixmap_as_drag_file(pixmap, max_age_sec=21600):
     return None
 
 
-def _build_file_drag_pixmap(pixmap, card_size=108):
-    """生成带 PNG 文件角标的圆角毛玻璃风格拖拽缩略图，提示已切换为文件拖拽"""
+def export_video_as_drag_file(video_path, max_age_sec=21600):
+    """将视频导出到拖拽临时目录（同盘优先硬链接零开销，跨盘分块拷贝），避免关窗或删抽屉卡片中断外部上传/粘贴。"""
+    if not video_path or not os.path.isfile(video_path):
+        return None
+    try:
+        os.makedirs(DRAG_FILE_TEMP_DIR, exist_ok=True)
+    except Exception as e:
+        logging.error(f"Failed to create drag temp dir: {e}")
+        return video_path
+
+    now = time.time()
+    try:
+        for name in os.listdir(DRAG_FILE_TEMP_DIR):
+            fpath = os.path.join(DRAG_FILE_TEMP_DIR, name)
+            try:
+                if os.path.isfile(fpath) and (now - os.path.getmtime(fpath)) > max_age_sec:
+                    os.remove(fpath)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    ext = os.path.splitext(video_path)[1].lower()
+    if ext not in SUPPORTED_DROP_VIDEO_EXTS:
+        ext = ".mp4"
+    filename = f"Capture_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}{ext}"
+    filepath = os.path.join(DRAG_FILE_TEMP_DIR, filename)
+    try:
+        try:
+            os.link(video_path, filepath)
+        except OSError:
+            DrawerStorage._atomic_copy_file(video_path, filepath)
+        if os.path.isfile(filepath):
+            return filepath
+    except Exception as e:
+        logging.warning(f"Failed to stage drag video file, falling back to source path: {e}")
+    return video_path
+
+
+def _file_drag_badge_for_path(filepath, default="PNG"):
+    ext = os.path.splitext(str(filepath or ""))[1].lstrip(".").upper()
+    return ext if ext and len(ext) <= 5 else default
+
+
+def _build_file_drag_pixmap(pixmap, card_size=108, badge_text="PNG"):
+    """生成带格式文件角标（PNG / MP4 / MOV 等）的圆角毛玻璃风格拖拽缩略图，提示已切换为文件拖拽"""
     margin = 6
     total = card_size + margin * 2
     canvas = QPixmap(total, total)
@@ -338,8 +382,13 @@ def _build_file_drag_pixmap(pixmap, card_size=108):
             painter.drawPixmap(int(round(ix)), int(round(iy)), scaled)
             painter.restore()
 
-        # 右下角 PNG 文件角标
-        badge_w, badge_h = 34, 18
+        # 右下角文件格式角标（PNG / MP4 / MOV / WEBM 等）
+        label = str(badge_text or "FILE").strip().upper() or "FILE"
+        badge_font = _drawer_ui_font(9, QFont.Bold)
+        painter.setFont(badge_font)
+        fm = painter.fontMetrics()
+        badge_w = max(34, min(card_size - 10, fm.horizontalAdvance(label) + 12))
+        badge_h = 18
         badge_rect = QRectF(
             card_rect.right() - badge_w - 5,
             card_rect.bottom() - badge_h - 5,
@@ -351,10 +400,8 @@ def _build_file_drag_pixmap(pixmap, card_size=108):
         painter.setPen(QPen(QColor(224, 185, 112, 220), 1.0))
         painter.drawPath(badge_path)
 
-        badge_font = _drawer_ui_font(9, QFont.Bold)
-        painter.setFont(badge_font)
         painter.setPen(QColor(252, 232, 186))
-        painter.drawText(badge_rect, Qt.AlignCenter, "PNG")
+        painter.drawText(badge_rect, Qt.AlignCenter, label)
     finally:
         painter.end()
     return canvas
@@ -435,11 +482,10 @@ def _install_file_drag_right_click_hook(state):
         return None
 
 
-def start_pixmap_file_drag(source_widget, pixmap, copy_to_clipboard=True):
-    """将图片转换为原生 OS 本地文件拖拽 (仅携带 file:// URL / CF_HDROP)，并可选同步至剪贴板"""
+def start_local_file_drag(source_widget, filepath, preview_pixmap, badge_text=None, copy_to_clipboard=True):
+    """通用原生 OS 本地文件拖拽 (仅携带 file:// URL / CF_HDROP)，支持拖拽中右键切换回贴图模式。"""
     _LAST_FILE_DRAG_STATE["toggled_to_pin"] = False
-    filepath = export_pixmap_as_drag_file(pixmap)
-    if not filepath:
+    if not filepath or not os.path.isfile(filepath):
         return None
 
     if copy_to_clipboard:
@@ -457,7 +503,8 @@ def start_pixmap_file_drag(source_widget, pixmap, copy_to_clipboard=True):
 
     drag = QDrag(source_widget)
     drag.setMimeData(mime)
-    preview = _build_file_drag_pixmap(pixmap)
+    badge = badge_text if badge_text else _file_drag_badge_for_path(filepath, default="FILE")
+    preview = _build_file_drag_pixmap(preview_pixmap, badge_text=badge)
     drag.setPixmap(preview)
     drag.setHotSpot(QPoint(preview.width() // 2, preview.height() // 2))
 
@@ -474,6 +521,29 @@ def start_pixmap_file_drag(source_widget, pixmap, copy_to_clipboard=True):
                 pass
         _LAST_FILE_DRAG_STATE["toggled_to_pin"] = bool(hook_state.get("toggled_to_pin", False))
     return res
+
+
+def start_pixmap_file_drag(source_widget, pixmap, copy_to_clipboard=True):
+    """将图片转换为原生 OS 本地 PNG 文件拖拽，并可选同步至剪贴板"""
+    filepath = export_pixmap_as_drag_file(pixmap)
+    if not filepath:
+        _LAST_FILE_DRAG_STATE["toggled_to_pin"] = False
+        return None
+    return start_local_file_drag(
+        source_widget, filepath, pixmap, badge_text="PNG", copy_to_clipboard=copy_to_clipboard
+    )
+
+
+def start_video_file_drag(source_widget, video_path, preview_pixmap, copy_to_clipboard=True):
+    """将视频转换为原生 OS 本地视频文件拖拽（角标按真实格式显示 MP4/MOV/WEBM 等），支持拖拽中右键切换回贴图"""
+    filepath = export_video_as_drag_file(video_path)
+    if not filepath:
+        _LAST_FILE_DRAG_STATE["toggled_to_pin"] = False
+        return None
+    badge = _file_drag_badge_for_path(filepath, default="MP4")
+    return start_local_file_drag(
+        source_widget, filepath, preview_pixmap, badge_text=badge, copy_to_clipboard=copy_to_clipboard
+    )
 
 
 def _track_pin_ghost_drag_until_drop_or_toggle(pixmap, badge_text="贴图"):
@@ -1084,7 +1154,7 @@ class DrawerHoverPreview(QWidget):
             dur_txt = _format_video_duration(getattr(item, "duration", 0.0))
             sz_txt = _format_file_size(getattr(item, "file_size", 0))
             self._res_label = f"▶ {dur_txt} · {sz_txt}"
-            self._hint_label = "双击/拖出视频贴图 · 右键扫码传手机/更多"
+            self._hint_label = "拖出视频贴图 · 拖时右键切视频文件/贴图 · 右键更多"
         else:
             self._hint_label = "拖出贴图 · 拖时右键切 PNG/贴图 · 右键更多"
 
@@ -3089,7 +3159,8 @@ class PinDrawerWindow(QWidget):
                 return
             elif chosen == act_copy_file:
                 if item.is_video and item.video_path and os.path.isfile(item.video_path):
-                    if _set_clipboard_file_url(item.video_path):
+                    staged_vid = export_video_as_drag_file(item.video_path) or item.video_path
+                    if _set_clipboard_file_url(staged_vid):
                         QToolTip.showText(gpos, "📄 视频文件已复制到剪贴板（可直接 Ctrl+V 发送）", None, QRect(), 2200)
                 elif pix and not pix.isNull():
                     if copy_pixmap_as_clipboard_file(pix):
@@ -3185,31 +3256,14 @@ class PinDrawerWindow(QWidget):
 
         if target_item.is_video and target_item.video_path and os.path.isfile(target_item.video_path):
             vpath = target_item.video_path
-            _set_clipboard_file_url(vpath)
-            grabber = QWidget.mouseGrabber()
-            if grabber is not None:
-                try:
-                    grabber.releaseMouse()
-                except Exception:
-                    pass
-            mime = QMimeData()
-            mime.setUrls([QUrl.fromLocalFile(vpath)])
-            drag = QDrag(self)
-            drag.setMimeData(mime)
-            preview = _build_file_drag_pixmap(pix)
-            drag.setPixmap(preview)
-            drag.setHotSpot(QPoint(preview.width() // 2, preview.height() // 2))
-            try:
-                drag.exec_(Qt.CopyAction, Qt.CopyAction)
-            finally:
-                self._file_drag_armed = False
-                self._suppress_next_context_menu = False
-            return
+            file_drag_fn = lambda w, p, vp=vpath: start_video_file_drag(w, vp, p, copy_to_clipboard=True)
+        else:
+            file_drag_fn = start_pixmap_file_drag
 
         outcome, _drag_res, drop_pos = "file", None, QCursor.pos()
         try:
             outcome, _drag_res, drop_pos = run_toggleable_drag(
-                self, pix, start_mode="file", copy_to_clipboard=True, file_drag_fn=start_pixmap_file_drag
+                self, pix, start_mode="file", copy_to_clipboard=True, file_drag_fn=file_drag_fn
             )
         finally:
             self._file_drag_armed = False

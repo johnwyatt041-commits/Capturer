@@ -296,6 +296,103 @@ class TestLanMediaShareHotspotAndVideoPin(unittest.TestCase):
                 pin_drawer.DRAWER_DIR = orig_dir
                 pin_drawer.INDEX_FILE = orig_idx
 
+    def test_video_drag_toggle_badge_and_video_pin_right_click_switch(self):
+        from PyQt5.QtCore import QPoint
+
+        # 1) Badge labels match actual file format instead of hardcoded PNG
+        self.assertEqual(pin_drawer._file_drag_badge_for_path("demo.mp4"), "MP4")
+        self.assertEqual(pin_drawer._file_drag_badge_for_path("clip.mov"), "MOV")
+        self.assertEqual(pin_drawer._file_drag_badge_for_path("rec.webm"), "WEBM")
+        self.assertEqual(pin_drawer._file_drag_badge_for_path("shot.png"), "PNG")
+
+        pm = _make_sample_pixmap(120, 80, "#2563EB")
+        drag_mp4 = pin_drawer._build_file_drag_pixmap(pm, badge_text="MP4")
+        drag_mov = pin_drawer._build_file_drag_pixmap(pm, badge_text="MOV")
+        self.assertFalse(drag_mp4.isNull())
+        self.assertFalse(drag_mov.isNull())
+        self.assertEqual(drag_mp4.size(), drag_mov.size())
+
+        with tempfile.TemporaryDirectory() as td:
+            drawer_dir = os.path.join(td, "drawer")
+            index_file = os.path.join(drawer_dir, "drawer_index.json")
+            src_mp4 = _make_sample_mp4(os.path.join(td, "sample_clip.mp4"), frames=10, width=180, height=120, fps=10.0)
+
+            # 2) start_video_file_drag stages independent drag file and uses MP4 badge
+            captured_calls = []
+            def _fake_local_drag(src_w, fp, preview_pm, badge_text=None, copy_to_clipboard=True):
+                captured_calls.append((fp, badge_text, copy_to_clipboard))
+                return Qt.CopyAction
+
+            with mock.patch.object(pin_drawer, "start_local_file_drag", side_effect=_fake_local_drag):
+                res = pin_drawer.start_video_file_drag(None, src_mp4, pm, copy_to_clipboard=True)
+            self.assertEqual(res, Qt.CopyAction)
+            self.assertEqual(len(captured_calls), 1)
+            staged_fp, badge_used, copied_flag = captured_calls[0]
+            self.assertEqual(badge_used, "MP4")
+            self.assertTrue(copied_flag)
+            self.assertTrue(os.path.isfile(staged_fp))
+            self.assertTrue(staged_fp.lower().endswith(".mp4"))
+
+            # 3) PinDrawer video card right-click drag uses run_toggleable_drag + start_video_file_drag
+            #    and toggling back to pin ("drop_pin") extracts video to desktop pin!
+            orig_dir, orig_idx = pin_drawer.DRAWER_DIR, pin_drawer.INDEX_FILE
+            pin_drawer.DRAWER_DIR = drawer_dir
+            pin_drawer.INDEX_FILE = index_file
+            try:
+                drawer = pin_drawer.PinDrawerWindow(main_app=None)
+                try:
+                    with mock.patch.object(pin_drawer, "_get_drawer_video_max_mb", return_value=100):
+                        self.assertTrue(drawer.add_video_file(src_mp4, keep_open_ms=0, silent_errors=True))
+                    extracted = []
+                    vid_drag_badges = []
+
+                    def _fake_run_toggleable(widget, preview, start_mode="file", copy_to_clipboard=True, file_drag_fn=None):
+                        self.assertEqual(start_mode, "file")
+                        self.assertIsNotNone(file_drag_fn)
+                        with mock.patch.object(pin_drawer, "start_local_file_drag", side_effect=lambda w, f, p, badge_text=None, copy_to_clipboard=True: vid_drag_badges.append((f, badge_text))):
+                            file_drag_fn(widget, preview)
+                        return ("drop_pin", None, QPoint(400, 400))
+
+                    with mock.patch.object(pin_drawer, "run_toggleable_drag", side_effect=_fake_run_toggleable), \
+                         mock.patch.object(drawer, "_extract_item_to_pin", side_effect=lambda i, pos: extracted.append((i, pos))):
+                        drawer._trigger_internal_card_file_drag(0)
+
+                    self.assertEqual(len(vid_drag_badges), 1)
+                    self.assertEqual(vid_drag_badges[0][1], "MP4")
+                    self.assertEqual(len(extracted), 1)
+                    self.assertEqual(extracted[0][0], 0)
+                finally:
+                    drawer.close()
+            finally:
+                pin_drawer.DRAWER_DIR = orig_dir
+                pin_drawer.INDEX_FILE = orig_idx
+
+            # 4) VideoPinWindow supports mid-drag right-click toggle via run_toggleable_drag + start_video_file_drag
+            vpin = capture.VideoPinWindow(src_mp4, main_app_ref=None, initial_pos=QPoint(120, 120), owns_file=False)
+            try:
+                vpin._left_dragging = True
+                self.assertTrue(vpin.is_playing)
+                vpin_badges = []
+
+                def _fake_vpin_toggle(widget, preview, start_mode="file", copy_to_clipboard=True, file_drag_fn=None):
+                    self.assertIs(widget, vpin)
+                    self.assertEqual(start_mode, "file")
+                    with mock.patch.object(pin_drawer, "start_local_file_drag", side_effect=lambda w, f, p, badge_text=None, copy_to_clipboard=True: vpin_badges.append((f, badge_text))):
+                        file_drag_fn(widget, preview)
+                    return ("drop_pin", None, QPoint(600, 500))
+
+                with mock.patch.object(capture, "run_toggleable_drag", side_effect=_fake_vpin_toggle):
+                    vpin._trigger_os_file_drag()
+
+                self.assertEqual(len(vpin_badges), 1)
+                self.assertEqual(vpin_badges[0][1], "MP4")
+                self.assertTrue(vpin.is_playing)
+                self.assertTrue(vpin.isVisible())
+                self.assertEqual(vpin.pos().x(), max(0, 600 - vpin.width() // 2))
+                self.assertEqual(vpin.pos().y(), max(0, 500 - vpin.height() // 2))
+            finally:
+                vpin.close()
+
 
 if __name__ == "__main__":
     unittest.main()
