@@ -220,7 +220,7 @@ from frosted_ui import FrostedBarWidget, FrostedTrayMenu, create_frosted_pixmap
 # ==========================================
 # 应用版本与在线更新
 # ==========================================
-APP_VERSION = "1.6.7"
+APP_VERSION = "1.6.8"
 GITHUB_REPO = "johnwyatt041-commits/Capturer"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -11036,17 +11036,30 @@ class VectorIconFactory:
             p.drawLine(QPointF(14.0, 13.5), QPointF(21.8, 13.5))
             p.drawLine(QPointF(14.0, 18.8), QPointF(19.2, 18.8))
         elif name == 'translate':
-            p.drawRoundedRect(QRectF(3.6, 6.0, 9.0, 10.8), 2.0, 2.0)
-            p.drawRoundedRect(QRectF(14.4, 10.2, 9.0, 10.8), 2.0, 2.0)
-            p.drawLine(QPointF(6.0, 9.5), QPointF(10.2, 9.5))
-            p.drawLine(QPointF(6.0, 12.5), QPointF(10.2, 12.5))
-            p.drawLine(QPointF(16.8, 13.8), QPointF(21.0, 13.8))
-            p.drawLine(QPointF(16.8, 16.8), QPointF(21.0, 16.8))
-            arrow = QPainterPath()
-            arrow.moveTo(12.2, 7.2)
-            arrow.lineTo(15.0, 10.0)
-            arrow.lineTo(12.2, 12.8)
-            p.drawPath(arrow)
+            # 经典「文 / A」矢量翻译图标：左上「文」+ 右下「A」，22px 下清晰直观
+            p.save()
+            pen = QPen(p.pen())
+            pen.setWidthF(max(1.75, pen.widthF() * 0.90))
+            p.setPen(pen)
+            # 左上「文」
+            p.drawLine(QPointF(9.1, 3.6), QPointF(9.1, 6.2))
+            p.drawLine(QPointF(3.6, 6.5), QPointF(14.6, 6.5))
+            sweep_l = QPainterPath()
+            sweep_l.moveTo(12.2, 6.5)
+            sweep_l.quadTo(10.8, 12.6, 4.4, 15.8)
+            p.drawPath(sweep_l)
+            sweep_r = QPainterPath()
+            sweep_r.moveTo(6.4, 8.8)
+            sweep_r.quadTo(9.0, 12.6, 13.6, 15.2)
+            p.drawPath(sweep_r)
+            # 右下「A」
+            a_path = QPainterPath()
+            a_path.moveTo(14.0, 23.0)
+            a_path.lineTo(18.6, 12.2)
+            a_path.lineTo(23.2, 23.0)
+            p.drawPath(a_path)
+            p.drawLine(QPointF(15.6, 19.5), QPointF(21.6, 19.5))
+            p.restore()
         elif name == 'scroll':
             p.drawRoundedRect(QRectF(5.0, 4.2, 17.0, 18.6), 3.0, 3.0)
             p.drawLine(QPointF(13.5, 8.2), QPointF(13.5, 18.0))
@@ -11638,18 +11651,13 @@ class SnipasteToolbar(FrostedBarWidget):
         layout.addWidget(self._create_divider())
 
         # --- 组 3: 扩展功能 ---
-        # 10. 裁剪
-        self.btn_crop = self._create_btn("crop", "裁剪选区", checkable=False)
-        self.btn_crop.clicked.connect(lambda: self.action_triggered.emit('CROP'))
-        layout.addWidget(self.btn_crop)
-
-        # 11. 旋转 / 翻转
+        # 10. 旋转 / 翻转
         self.btn_rotate = self._create_btn("rotate", "旋转 / 翻转", checkable=True)
         self.btn_rotate.clicked.connect(lambda: self._on_tool_btn_clicked('ROTATE'))
         layout.addWidget(self.btn_rotate)
         self.tool_buttons['ROTATE'] = self.btn_rotate
 
-        # 12. 识图翻译
+        # 11. 识图翻译
         self.btn_ocr = self._create_btn("ocr", "文字识别与多语言翻译 (F2)", checkable=False)
         self.btn_ocr.clicked.connect(lambda: self.action_triggered.emit('OCR'))
         layout.addWidget(self.btn_ocr)
@@ -11669,36 +11677,16 @@ class SnipasteToolbar(FrostedBarWidget):
         self.btn_record.clicked.connect(lambda: self.action_triggered.emit('RECORD'))
         layout.addWidget(self.btn_record)
 
-        # 15. 截图历史
-        self.btn_history = self._create_btn("history", "截图历史", checkable=False)
-        self.btn_history.clicked.connect(lambda: self.action_triggered.emit('HISTORY'))
-        layout.addWidget(self.btn_history)
-
-        # 16. 窗口置顶 (DeskPin)
-        self.btn_win_pin = self._create_btn("window_pin", "窗口置顶 (DeskPin: 点击任意窗口将其置顶)", checkable=False)
-        self.btn_win_pin.clicked.connect(lambda: self.action_triggered.emit('WINDOW_PIN'))
-        layout.addWidget(self.btn_win_pin)
-
         # 分隔线 3: 1 × 24 px, #D4D4D4
         layout.addWidget(self._create_divider())
 
         # --- 组 4: 结果操作 ---
-        # 15. 关闭 / 取消
-        self.btn_close = self._create_btn("close", "退出截图 (Esc)", checkable=False)
-        self.btn_close.clicked.connect(lambda: self.action_triggered.emit('CLOSE'))
-        layout.addWidget(self.btn_close)
-
-        # 16. 贴图
-        self.btn_pin = self._create_btn("pin", "贴图到桌面 (F3)", checkable=False)
-        self.btn_pin.clicked.connect(lambda: self.action_triggered.emit('PIN'))
-        layout.addWidget(self.btn_pin)
-
-        # 17. 保存
+        # 15. 保存
         self.btn_save = self._create_btn("save", "保存到文件 (Ctrl+S)", checkable=False)
         self.btn_save.clicked.connect(lambda: self.action_triggered.emit('SAVE'))
         layout.addWidget(self.btn_save)
 
-        # 18. 复制完成
+        # 16. 复制完成
         self.btn_copy = self._create_btn("copy", "复制到剪贴板并退出 (Ctrl+C / 回车)", checkable=False)
         self.btn_copy.clicked.connect(lambda: self.action_triggered.emit('COPY'))
         layout.addWidget(self.btn_copy)
@@ -11720,7 +11708,6 @@ class SnipasteToolbar(FrostedBarWidget):
         self.btn_mosaic_blur.setToolTip(_fmt("马赛克 / 高斯模糊", "hotkey_tool_mosaic_blur"))
         self.btn_text.setToolTip(_fmt("文本", "hotkey_tool_text"))
         self.btn_eraser.setToolTip(_fmt("橡皮擦 (拖拽整项擦除)", "hotkey_tool_eraser"))
-        self.btn_crop.setToolTip(_fmt("裁剪选区", "hotkey_tool_crop"))
         self.btn_rotate.setToolTip(_fmt("旋转 / 翻转", "hotkey_tool_rotate"))
         self.btn_ocr.setToolTip(_fmt("文字识别与多语言翻译", "hotkey_ocr", "F2"))
         self.btn_ocr_translate.setToolTip(_fmt("一键翻译当前截图 (结果显示方式可在设置中切换)", "hotkey_tool_translate"))
@@ -11729,9 +11716,6 @@ class SnipasteToolbar(FrostedBarWidget):
             f"滚动长截图 ({hk_scroll} · 开始后按 Space 暂停/完成)" if hk_scroll else "滚动长截图 (开始后按 Space 暂停/完成)"
         )
         self.btn_record.setToolTip(_fmt("屏幕录制", "hotkey_record", "F4"))
-        self.btn_history.setToolTip(_fmt("截图历史", "hotkey_history"))
-        self.btn_win_pin.setToolTip(_fmt("窗口置顶 (DeskPin: 点击任意窗口将其置顶)", "hotkey_window_pin"))
-        self.btn_pin.setToolTip(_fmt("贴图到桌面", "hotkey_pin", "F3"))
 
     def _on_tool_btn_clicked(self, tool_name):
         # 严格互斥：点击一个工具时，立即将其它工具全部反选，杜绝多工具叠加
@@ -23368,16 +23352,16 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             rc.reset_clicked.connect(self.cancel_rotation_preview)
 
         # 映射工具栏按钮，使内部方法与异步逻辑完全打通
-        self.btn_crop = self.toolbar.btn_crop
+        self.btn_crop = getattr(self.toolbar, 'btn_crop', None)
         self.btn_ocr = self.toolbar.btn_ocr
         self.btn_scroll = self.toolbar.btn_scroll
         self.btn_record = self.toolbar.btn_record
-        self.btn_history = self.toolbar.btn_history
+        self.btn_history = getattr(self.toolbar, 'btn_history', None)
         self.btn_win_pin = getattr(self.toolbar, 'btn_win_pin', None)
-        self.btn_pin = self.toolbar.btn_pin
+        self.btn_pin = getattr(self.toolbar, 'btn_pin', None)
         self.btn_save = self.toolbar.btn_save
         self.btn_copy = self.toolbar.btn_copy
-        self.btn_close = self.toolbar.btn_close
+        self.btn_close = getattr(self.toolbar, 'btn_close', None)
 
         self.update_undo_redo_states()
         self.toolbar.hide()

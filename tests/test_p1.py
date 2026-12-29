@@ -386,6 +386,26 @@ class TestP1Item8CoordinatesLongshotUndoCrop(unittest.TestCase):
         _, stats_bad = capture.stitch_scroll_frame_images([u1, u2])
         self.assertGreater(stats_bad["low_confidence_frames"], 0)
 
+    def test_snipaste_toolbar_streamlined_buttons_and_translate_icon(self):
+        tb = capture.SnipasteToolbar()
+        try:
+            for removed in ("btn_crop", "btn_history", "btn_win_pin", "btn_close", "btn_pin"):
+                self.assertFalse(hasattr(tb, removed), f"{removed} should be removed from SnipasteToolbar")
+            for kept in ("btn_rect_ellipse", "btn_rotate", "btn_ocr", "btn_ocr_translate",
+                         "btn_scroll", "btn_record", "btn_save", "btn_copy"):
+                self.assertTrue(hasattr(tb, kept), f"{kept} should remain on SnipasteToolbar")
+            tb.refresh_tooltips({})
+            pm = capture.VectorIconFactory.create_pixmap("translate", QColor("#1D1D1F"), size=44)
+            self.assertFalse(pm.isNull())
+            img = pm.toImage()
+            non_transparent = sum(
+                1 for y in range(img.height()) for x in range(img.width())
+                if QColor.fromRgba(img.pixel(x, y)).alpha() > 0
+            )
+            self.assertGreater(non_transparent, 80)
+        finally:
+            tb.close()
+
 
 class TestP1Item9VideoAndGifExport(unittest.TestCase):
     @classmethod
