@@ -216,11 +216,21 @@ from pin_drawer import (
 )
 from text_drawer import TextDrawerWindow
 from frosted_ui import FrostedBarWidget, FrostedTrayMenu, create_frosted_pixmap
+from video_polish import (
+    BG_PRESETS,
+    ASPECT_PRESETS,
+    PolishConfig,
+    MouseTrackSampler,
+    VideoPolishRenderer,
+    TrimTimelineBar,
+    export_polished_mp4,
+    export_polished_gif,
+)
 
 # ==========================================
 # 应用版本与在线更新
 # ==========================================
-APP_VERSION = "1.6.8"
+APP_VERSION = "1.7.0"
 GITHUB_REPO = "johnwyatt041-commits/Capturer"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -20346,11 +20356,13 @@ def convert_video_to_gif(
 
 
 class GifExportWorker(_ManagedQThread):
-    """后台 GIF 转换线程，避免转换大分辨率录屏时阻塞主界面。"""
+    """后台 GIF 转换线程（支持可选演示美化、裁剪与倍速），避免转换大分辨率录屏时阻塞主界面。"""
     done = pyqtSignal(str)
     failed = pyqtSignal(str)
+    progress = pyqtSignal(int)
 
-    def __init__(self, video_path, gif_path, max_fps=10, scale=0.75, max_frames=300, max_memory_mb=128):
+    def __init__(self, video_path, gif_path, max_fps=10, scale=0.75, max_frames=300, max_memory_mb=128,
+                 polish_cfg=None, mouse_track=None):
         super().__init__()
         self.video_path = video_path
         self.gif_path = gif_path
@@ -20358,6 +20370,8 @@ class GifExportWorker(_ManagedQThread):
         self.scale = scale
         self.max_frames = max_frames
         self.max_memory_mb = max_memory_mb
+        self.polish_cfg = polish_cfg
+        self.mouse_track = mouse_track
         self._cancel_event = threading.Event()
 
     def cancel(self):
@@ -20365,21 +20379,73 @@ class GifExportWorker(_ManagedQThread):
 
     def run(self):
         try:
-            ok = convert_video_to_gif(
-                self.video_path,
-                self.gif_path,
-                max_fps=self.max_fps,
-                scale=self.scale,
-                max_frames=self.max_frames,
-                max_memory_mb=self.max_memory_mb,
-                is_cancelled_fn=self._cancel_event.is_set,
-            )
+            if self.polish_cfg is not None:
+                ok = export_polished_gif(
+                    self.video_path,
+                    self.gif_path,
+                    self.polish_cfg,
+                    mouse_track=self.mouse_track,
+                    max_fps=self.max_fps,
+                    scale=self.scale,
+                    max_frames=self.max_frames,
+                    max_memory_mb=self.max_memory_mb,
+                    progress_cb=self.progress.emit,
+                    is_cancelled_fn=self._cancel_event.is_set,
+                )
+            else:
+                ok = convert_video_to_gif(
+                    self.video_path,
+                    self.gif_path,
+                    max_fps=self.max_fps,
+                    scale=self.scale,
+                    max_frames=self.max_frames,
+                    max_memory_mb=self.max_memory_mb,
+                    is_cancelled_fn=self._cancel_event.is_set,
+                )
             if self._cancel_event.is_set():
                 return
             if ok and os.path.isfile(self.gif_path) and os.path.getsize(self.gif_path) > 0:
                 self.done.emit(self.gif_path)
             else:
                 self.failed.emit("GIF 动图生成失败，请检查录屏文件。")
+        except Exception as e:
+            if not self._cancel_event.is_set():
+                self.failed.emit(str(e))
+
+
+class PolishedMp4ExportWorker(_ManagedQThread):
+    """后台渲染带背景/圆角/阴影/点击放大/裁剪/倍速的标准 MP4。"""
+    done = pyqtSignal(str)
+    failed = pyqtSignal(str)
+    progress = pyqtSignal(int)
+
+    def __init__(self, src_video_path, dst_mp4_path, polish_cfg, mouse_track=None):
+        super().__init__()
+        self.src_video_path = src_video_path
+        self.dst_mp4_path = dst_mp4_path
+        self.polish_cfg = polish_cfg
+        self.mouse_track = mouse_track
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        self._cancel_event.set()
+
+    def run(self):
+        try:
+            ok = export_polished_mp4(
+                self.src_video_path,
+                self.dst_mp4_path,
+                self.polish_cfg,
+                mouse_track=self.mouse_track,
+                progress_cb=self.progress.emit,
+                is_cancelled_fn=self._cancel_event.is_set,
+            )
+            if self._cancel_event.is_set():
+                return
+            if ok and os.path.isfile(self.dst_mp4_path) and os.path.getsize(self.dst_mp4_path) > 0:
+                self.done.emit(self.dst_mp4_path)
+            else:
+                self.failed.emit("美化视频导出失败，请检查磁盘空间或视频文件。")
         except Exception as e:
             if not self._cancel_event.is_set():
                 self.failed.emit(str(e))
@@ -20402,6 +20468,7 @@ class ScreenRecorderThread(_ManagedQThread):
         self.frame_count = 0
         self.fps = 30
         self.duration = 0.0
+        self._mouse_sampler = None
 
     def pause(self):
         self.is_paused = True
@@ -20509,6 +20576,7 @@ class ScreenRecorderThread(_ManagedQThread):
                     "width": cap_w,
                     "height": cap_h,
                 }
+                self._mouse_sampler = MouseTrackSampler(cx0, cy0, cap_w, cap_h)
 
                 while self.is_running and not self.is_stop_requested():
                     now = time.time()
@@ -20545,6 +20613,8 @@ class ScreenRecorderThread(_ManagedQThread):
                         if self.is_stop_requested():
                             break
                         writer.write(frame_bgr)
+                        if self._mouse_sampler is not None:
+                            self._mouse_sampler.sample(self.frame_count / float(max(1, self.fps)))
                         self.frame_count += 1
 
                     next_frame_time += frame_interval
@@ -20586,7 +20656,8 @@ class ScreenRecorderThread(_ManagedQThread):
             'frame_count': self.frame_count,
             'fps': self.fps,
             'quality_key': self.quality_key,
-            'quality_name': preset['name']
+            'quality_name': preset['name'],
+            'mouse_track': self._mouse_sampler.to_dict() if self._mouse_sampler is not None else {'samples': [], 'clicks': []},
         }
         self.recording_finished.emit(info)
 
@@ -21635,42 +21706,134 @@ class RecordingExportDialog(QDialog):
         self.main_app_ref = main_app_ref
         self.video_path = info.get('video_path', '')
         self._source_container = detect_video_container(self.video_path)
+        self.mouse_track = info.get('mouse_track') if isinstance(info.get('mouse_track'), dict) else {'samples': [], 'clicks': []}
         self.temp_gif_path = None
+        self._temp_polish_files = set()
+        self._polished_mp4_cache = {}  # cache_key -> temp mp4 path
         self._clipboard_gif_paths = set()
         self._gif_worker = None
+        self._mp4_worker = None
         self._dialog_closed = False
         self.cap = None
         self.total_frames = 0
         self.current_frame = 0
+        self._current_src_bgr = None
         self._current_raw_pixmap = None
-        self.fps = info.get('fps', 30.0) or 30.0
+        self.fps = float(info.get('fps', 30.0) or 30.0)
         self.is_playing = False
+        self.polish_cfg = PolishConfig()
+        self._renderer = None
+        self._demo_preset_active = False
 
-        self.setWindowTitle("屏幕录制 - 导出预览")
+        self.setWindowTitle("屏幕录制 - 导出与美化")
         self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
-        self.setMinimumSize(720, 460)
+        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
+        self.setMinimumSize(940, 580)
         self.setAttribute(Qt.WA_StyledBackground, True)
 
         self.setStyleSheet(CODEX_DIALOG_BASE_QSS + f"""
             QWidget#recBody {{
-                background-color: #FCFCFD;
+                background-color: #F3F3F3;
             }}
             QLabel#recPreviewStage {{
-                background-color: #F4F4F5;
-                color: #71717A;
-                border: 1px solid #E4E4E7;
+                background-color: #EAEAEF;
+                color: #5C5C5C;
+                border: 1px solid #E5E5E5;
                 border-radius: 10px;
                 font-size: 13px;
             }}
             QLabel#recTimeLabel {{
                 font-family: {CODEX_MONO_FAMILY};
                 font-size: 11.5px;
-                color: #71717A;
+                color: #52525B;
             }}
             QLabel#recOptLabel {{
                 font-size: 12px;
                 color: #52525B;
                 font-weight: 400;
+                background: transparent;
+            }}
+            QLabel#recSectionTitle {{
+                font-size: 12.5px;
+                font-weight: 600;
+                color: #1B1B1B;
+                background: transparent;
+            }}
+            QLabel#recMutedHint {{
+                font-size: 11px;
+                color: #71717A;
+                background: transparent;
+            }}
+            QFrame#recPolishCard {{
+                background-color: #FFFFFF;
+                border: 1px solid #E5E5E5;
+                border-radius: 8px;
+            }}
+            QPushButton#recMagicBtn {{
+                background: #FFFFFF;
+                color: #005FB8;
+                border: 1px solid #005FB8;
+                border-radius: 6px;
+                padding: 0 12px;
+                height: 30px;
+                font-size: 12.5px;
+                font-weight: 600;
+            }}
+            QPushButton#recMagicBtn:hover {{
+                background: #EFF6FC;
+            }}
+            QPushButton#recMagicBtn:checked {{
+                background: #005FB8;
+                color: #FFFFFF;
+                border: 1px solid #005FB8;
+            }}
+            QPushButton#recSmallBtn {{
+                background: #FFFFFF;
+                color: #1B1B1B;
+                border: 1px solid #E5E5E5;
+                border-bottom: 1px solid #C5C5C5;
+                border-radius: 5px;
+                padding: 0 9px;
+                height: 28px;
+                font-size: 12px;
+            }}
+            QPushButton#recSmallBtn:hover {{
+                background: #F6F6F6;
+            }}
+            QPushButton#recPrimaryBlue {{
+                background: #005FB8;
+                color: #FFFFFF;
+                border: 1px solid #005FB8;
+                border-bottom: 1px solid #003E73;
+                border-radius: 5px;
+                padding: 0 14px;
+                height: 34px;
+                font-size: 12.5px;
+                font-weight: 600;
+            }}
+            QPushButton#recPrimaryBlue:hover {{
+                background: #196FBF;
+            }}
+            QPushButton#recPrimaryBlue:disabled {{
+                background: #C5C5C5;
+                border-color: #C5C5C5;
+            }}
+            QProgressBar#recExportBar {{
+                border: 1px solid #E5E5E5;
+                border-radius: 5px;
+                background: #FFFFFF;
+                text-align: center;
+                font-size: 11px;
+                color: #1B1B1B;
+                height: 20px;
+            }}
+            QProgressBar#recExportBar::chunk {{
+                background-color: #005FB8;
+                border-radius: 4px;
+            }}
+            QScrollArea#recInspectorScroll {{
+                background: transparent;
+                border: none;
             }}
         """)
 
@@ -21686,12 +21849,12 @@ class RecordingExportDialog(QDialog):
         else:
             size_str = f"{file_size_bytes / 1024:.1f} KB"
 
-        # 1. 顶部 Codex 摘要栏
+        # 1. 顶部摘要栏 + 一键演示美化开关
         top_w = QWidget()
         top_w.setObjectName("codexTopBar")
         top_lay = QVBoxLayout(top_w)
-        top_lay.setContentsMargins(20, 14, 20, 12)
-        top_lay.setSpacing(8)
+        top_lay.setContentsMargins(18, 12, 18, 10)
+        top_lay.setSpacing(7)
 
         head_row = QHBoxLayout()
         head_row.setSpacing(10)
@@ -21705,15 +21868,26 @@ class RecordingExportDialog(QDialog):
         head_row.addWidget(title)
         head_row.addStretch()
 
+        self.btn_magic_polish = QPushButton("✨ 一键演示美化")
+        self.btn_magic_polish.setObjectName("recMagicBtn")
+        self.btn_magic_polish.setCheckable(True)
+        self.btn_magic_polish.setCursor(Qt.PointingHandCursor)
+        self.btn_magic_polish.clicked.connect(self._toggle_demo_preset)
+        head_row.addWidget(self.btn_magic_polish)
+
         pills_row = QHBoxLayout()
         pills_row.setSpacing(8)
-        for text in [
+        click_cnt = len(self.mouse_track.get("clicks") or [])
+        pill_texts = [
             f"时长 {dur_str}",
             f"{info.get('width', 0)} × {info.get('height', 0)}",
             f"{info.get('frame_count', 0)} 帧 · {int(self.fps)} fps",
             f"画质：{info.get('quality_name', '原画')}",
             size_str,
-        ]:
+        ]
+        if click_cnt > 0:
+            pill_texts.append(f"记录 {click_cnt} 次点击")
+        for text in pill_texts:
             pill = QLabel(text)
             pill.setObjectName("codexPill")
             pills_row.addWidget(pill)
@@ -21723,72 +21897,275 @@ class RecordingExportDialog(QDialog):
         top_lay.addLayout(pills_row)
         main_layout.addWidget(top_w)
 
-        # 2. 主预览与播放控制区
+        # 2. 主体双栏区：左预览+裁剪时间轴 | 右美化参数栏
         body_w = QWidget()
         body_w.setObjectName("recBody")
-        body_lay = QVBoxLayout(body_w)
-        body_lay.setContentsMargins(20, 16, 20, 16)
-        body_lay.setSpacing(12)
+        body_row = QHBoxLayout(body_w)
+        body_row.setContentsMargins(16, 14, 16, 12)
+        body_row.setSpacing(14)
+
+        # 左侧预览与时间轴列
+        left_col = QVBoxLayout()
+        left_col.setSpacing(10)
 
         self.preview_label = QLabel()
         self.preview_label.setObjectName("recPreviewStage")
         self.preview_label.setAlignment(Qt.AlignCenter)
-        self.preview_label.setMinimumHeight(180)
-        body_lay.addWidget(self.preview_label, 1)
+        self.preview_label.setMinimumSize(420, 260)
+        left_col.addWidget(self.preview_label, 1)
 
-        # 播放控制条
+        # 可视化裁剪 & 点击缩放时间轴
+        self.timeline = TrimTimelineBar()
+        self.timeline.seek_requested.connect(self._on_timeline_seek)
+        self.timeline.trim_changed.connect(self._on_trim_changed)
+        left_col.addWidget(self.timeline)
+
+        # 播放 + 裁剪快捷条
         ctrl_layout = QHBoxLayout()
-        ctrl_layout.setSpacing(10)
+        ctrl_layout.setSpacing(6)
 
         self.btn_play = QPushButton("▶ 播放")
-        self.btn_play.setObjectName("codexSecondaryBtn")
-        self.btn_play.setFixedWidth(78)
+        self.btn_play.setObjectName("recSmallBtn")
+        self.btn_play.setFixedWidth(74)
         self.btn_play.setCursor(Qt.PointingHandCursor)
         self.btn_play.clicked.connect(self.toggle_play)
         ctrl_layout.addWidget(self.btn_play)
 
-        self.slider = CodexSlider(Qt.Horizontal)
-        self.slider.sliderMoved.connect(self.on_slider_moved)
-        ctrl_layout.addWidget(self.slider, 1)
+        self.btn_set_in = QPushButton("[ 设起点")
+        self.btn_set_in.setObjectName("recSmallBtn")
+        self.btn_set_in.setCursor(Qt.PointingHandCursor)
+        self.btn_set_in.clicked.connect(self._set_trim_start_here)
+        ctrl_layout.addWidget(self.btn_set_in)
+
+        self.btn_set_out = QPushButton("设终点 ]")
+        self.btn_set_out.setObjectName("recSmallBtn")
+        self.btn_set_out.setCursor(Qt.PointingHandCursor)
+        self.btn_set_out.clicked.connect(self._set_trim_end_here)
+        ctrl_layout.addWidget(self.btn_set_out)
+
+        self.btn_reset_trim = QPushButton("重置裁剪")
+        self.btn_reset_trim.setObjectName("recSmallBtn")
+        self.btn_reset_trim.setCursor(Qt.PointingHandCursor)
+        self.btn_reset_trim.clicked.connect(self._reset_trim)
+        ctrl_layout.addWidget(self.btn_reset_trim)
+
+        ctrl_layout.addStretch()
 
         self.time_lbl = QLabel(f"00:00 / {dur_str}")
         self.time_lbl.setObjectName("recTimeLabel")
         ctrl_layout.addWidget(self.time_lbl)
+        left_col.addLayout(ctrl_layout)
 
-        body_lay.addLayout(ctrl_layout)
+        body_row.addLayout(left_col, 1)
 
-        # GIF 导出参数卡片
-        gif_card = QFrame()
-        gif_card.setObjectName("codexCard")
-        gif_opt_layout = QHBoxLayout(gif_card)
-        gif_opt_layout.setContentsMargins(14, 10, 14, 10)
-        gif_opt_layout.setSpacing(10)
+        # 右侧演示美化控制面板
+        inspector_scroll = QScrollArea()
+        inspector_scroll.setObjectName("recInspectorScroll")
+        inspector_scroll.setWidgetResizable(True)
+        inspector_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inspector_scroll.setFixedWidth(286)
 
-        lbl_gif_title = QLabel("GIF 导出参数")
-        lbl_gif_title.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #0D0D0D; background: transparent;")
-        gif_opt_layout.addWidget(lbl_gif_title)
-        gif_opt_layout.addSpacing(8)
+        inspector_host = QWidget()
+        inspector_host.setStyleSheet("background: transparent;")
+        insp_lay = QVBoxLayout(inspector_host)
+        insp_lay.setContentsMargins(0, 0, 4, 0)
+        insp_lay.setSpacing(8)
 
-        lbl_fps = QLabel("帧率")
-        lbl_fps.setObjectName("recOptLabel")
-        gif_opt_layout.addWidget(lbl_fps)
+        # Card 1: 外观包装（背景、比例、边距、圆角、投影）
+        card_look = QFrame()
+        card_look.setObjectName("recPolishCard")
+        look_lay = QVBoxLayout(card_look)
+        look_lay.setContentsMargins(12, 8, 12, 8)
+        look_lay.setSpacing(6)
+        lbl_look = QLabel("外观包装")
+        lbl_look.setObjectName("recSectionTitle")
+        look_lay.addWidget(lbl_look)
+
+        row_bg = QHBoxLayout()
+        row_bg.setSpacing(8)
+        l_bg = QLabel("背景")
+        l_bg.setObjectName("recOptLabel")
+        row_bg.addWidget(l_bg)
+        self.combo_bg = CodexComboBox()
+        for key, label, _c0, _c1 in BG_PRESETS:
+            self.combo_bg.addItem(label, key)
+        self.combo_bg.currentIndexChanged.connect(self._on_bg_changed)
+        row_bg.addWidget(self.combo_bg, 1)
+        look_lay.addLayout(row_bg)
+
+        row_ar = QHBoxLayout()
+        row_ar.setSpacing(8)
+        l_ar = QLabel("比例")
+        l_ar.setObjectName("recOptLabel")
+        row_ar.addWidget(l_ar)
+        self.combo_aspect = CodexComboBox()
+        for key, label in ASPECT_PRESETS:
+            self.combo_aspect.addItem(label, key)
+        self.combo_aspect.currentIndexChanged.connect(self._on_polish_option_changed)
+        row_ar.addWidget(self.combo_aspect, 1)
+        look_lay.addLayout(row_ar)
+
+        row_pad = QHBoxLayout()
+        row_pad.setSpacing(8)
+        l_pad = QLabel("边距")
+        l_pad.setObjectName("recOptLabel")
+        row_pad.addWidget(l_pad)
+        self.slider_padding = CodexSlider(Qt.Horizontal)
+        self.slider_padding.setRange(0, 18)
+        self.slider_padding.setValue(8)
+        self.slider_padding.valueChanged.connect(self._on_polish_option_changed)
+        row_pad.addWidget(self.slider_padding, 1)
+        self.lbl_pad_val = QLabel("8%")
+        self.lbl_pad_val.setObjectName("recTimeLabel")
+        self.lbl_pad_val.setFixedWidth(30)
+        self.lbl_pad_val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row_pad.addWidget(self.lbl_pad_val)
+        look_lay.addLayout(row_pad)
+
+        row_rad = QHBoxLayout()
+        row_rad.setSpacing(8)
+        l_rad = QLabel("圆角")
+        l_rad.setObjectName("recOptLabel")
+        row_rad.addWidget(l_rad)
+        self.slider_radius = CodexSlider(Qt.Horizontal)
+        self.slider_radius.setRange(0, 32)
+        self.slider_radius.setValue(16)
+        self.slider_radius.valueChanged.connect(self._on_polish_option_changed)
+        row_rad.addWidget(self.slider_radius, 1)
+        self.lbl_rad_val = QLabel("16")
+        self.lbl_rad_val.setObjectName("recTimeLabel")
+        self.lbl_rad_val.setFixedWidth(30)
+        self.lbl_rad_val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row_rad.addWidget(self.lbl_rad_val)
+        look_lay.addLayout(row_rad)
+
+        row_sh = QHBoxLayout()
+        l_sh = QLabel("窗口柔和阴影")
+        l_sh.setObjectName("recOptLabel")
+        row_sh.addWidget(l_sh)
+        row_sh.addStretch()
+        self.sw_shadow = CodexSwitch()
+        self.sw_shadow.setChecked(True)
+        self.sw_shadow.toggled.connect(self._on_polish_option_changed)
+        row_sh.addWidget(self.sw_shadow)
+        look_lay.addLayout(row_sh)
+        insp_lay.addWidget(card_look)
+
+        # Card 2: 镜头与光标 (Auto-Zoom & Click Ripple)
+        card_cam = QFrame()
+        card_cam.setObjectName("recPolishCard")
+        cam_lay = QVBoxLayout(card_cam)
+        cam_lay.setContentsMargins(12, 8, 12, 8)
+        cam_lay.setSpacing(6)
+        lbl_cam = QLabel("镜头与光标")
+        lbl_cam.setObjectName("recSectionTitle")
+        cam_lay.addWidget(lbl_cam)
+
+        row_zoom = QHBoxLayout()
+        l_zm = QLabel("点击自动聚焦放大")
+        l_zm.setObjectName("recOptLabel")
+        row_zoom.addWidget(l_zm)
+        row_zoom.addStretch()
+        self.sw_auto_zoom = CodexSwitch()
+        self.sw_auto_zoom.setChecked(False)
+        self.sw_auto_zoom.toggled.connect(self._on_polish_option_changed)
+        row_zoom.addWidget(self.sw_auto_zoom)
+        cam_lay.addLayout(row_zoom)
+
+        row_zscale = QHBoxLayout()
+        row_zscale.setSpacing(8)
+        l_zs = QLabel("缩放倍率")
+        l_zs.setObjectName("recOptLabel")
+        row_zscale.addWidget(l_zs)
+        self.combo_zoom_scale = CodexComboBox()
+        for label, val in [("1.4x 轻度", 1.4), ("1.8x 标准", 1.8), ("2.2x 特写", 2.2)]:
+            self.combo_zoom_scale.addItem(label, val)
+        self.combo_zoom_scale.setCurrentIndex(1)
+        self.combo_zoom_scale.currentIndexChanged.connect(self._on_polish_option_changed)
+        row_zscale.addWidget(self.combo_zoom_scale, 1)
+        cam_lay.addLayout(row_zscale)
+
+        row_rip = QHBoxLayout()
+        l_rip = QLabel("点击波纹动效")
+        l_rip.setObjectName("recOptLabel")
+        row_rip.addWidget(l_rip)
+        row_rip.addStretch()
+        self.sw_click_ripple = CodexSwitch()
+        self.sw_click_ripple.setChecked(False)
+        self.sw_click_ripple.toggled.connect(self._on_polish_option_changed)
+        row_rip.addWidget(self.sw_click_ripple)
+        cam_lay.addLayout(row_rip)
+
+        row_cur = QHBoxLayout()
+        l_cur = QLabel("平滑增强光标")
+        l_cur.setObjectName("recOptLabel")
+        row_cur.addWidget(l_cur)
+        row_cur.addStretch()
+        self.sw_show_cursor = CodexSwitch()
+        self.sw_show_cursor.setChecked(False)
+        self.sw_show_cursor.toggled.connect(self._on_polish_option_changed)
+        row_cur.addWidget(self.sw_show_cursor)
+        cam_lay.addLayout(row_cur)
+
+        hint_txt = (
+            f"已捕捉 {click_cnt} 处点击，开启后自动生成平滑缩放镜头"
+            if click_cnt > 0
+            else "本次未检测到鼠标点击（仍可使用背景、裁剪与倍速）"
+        )
+        self.lbl_click_hint = QLabel(hint_txt)
+        self.lbl_click_hint.setObjectName("recMutedHint")
+        self.lbl_click_hint.setWordWrap(True)
+        cam_lay.addWidget(self.lbl_click_hint)
+        insp_lay.addWidget(card_cam)
+
+        # Card 3: 倍速与 GIF 导出
+        card_out = QFrame()
+        card_out.setObjectName("recPolishCard")
+        out_lay = QVBoxLayout(card_out)
+        out_lay.setContentsMargins(12, 8, 12, 8)
+        out_lay.setSpacing(6)
+        lbl_out = QLabel("速度与 GIF")
+        lbl_out.setObjectName("recSectionTitle")
+        out_lay.addWidget(lbl_out)
+
+        row_spd = QHBoxLayout()
+        row_spd.setSpacing(8)
+        l_spd = QLabel("导出倍速")
+        l_spd.setObjectName("recOptLabel")
+        row_spd.addWidget(l_spd)
+        self.combo_speed = CodexComboBox()
+        for label, val in [("1.0x 原速", 1.0), ("1.25x 轻快", 1.25), ("1.5x 紧凑", 1.5), ("2.0x 快速", 2.0)]:
+            self.combo_speed.addItem(label, val)
+        self.combo_speed.currentIndexChanged.connect(self._on_polish_option_changed)
+        row_spd.addWidget(self.combo_speed, 1)
+        out_lay.addLayout(row_spd)
+
+        row_gfps = QHBoxLayout()
+        row_gfps.setSpacing(8)
+        l_gfps = QLabel("GIF 帧率")
+        l_gfps.setObjectName("recOptLabel")
+        row_gfps.addWidget(l_gfps)
         self.combo_gif_fps = CodexComboBox()
         self.combo_gif_fps.addItems(["5 FPS", "10 FPS", "15 FPS", "20 FPS"])
         self.combo_gif_fps.setCurrentIndex(1)
-        self.combo_gif_fps.setMinimumWidth(96)
-        gif_opt_layout.addWidget(self.combo_gif_fps)
+        row_gfps.addWidget(self.combo_gif_fps, 1)
+        out_lay.addLayout(row_gfps)
 
-        gif_opt_layout.addSpacing(6)
-        lbl_scale = QLabel("尺寸")
-        lbl_scale.setObjectName("recOptLabel")
-        gif_opt_layout.addWidget(lbl_scale)
+        row_gscl = QHBoxLayout()
+        row_gscl.setSpacing(8)
+        l_gscl = QLabel("GIF 尺寸")
+        l_gscl.setObjectName("recOptLabel")
+        row_gscl.addWidget(l_gscl)
         self.combo_gif_scale = CodexComboBox()
         self.combo_gif_scale.addItems(["原尺寸 (100%)", "高清 (75%)", "适中 (50%)", "紧凑 (33%)"])
         self.combo_gif_scale.setCurrentIndex(1)
-        self.combo_gif_scale.setMinimumWidth(130)
-        gif_opt_layout.addWidget(self.combo_gif_scale)
-        gif_opt_layout.addStretch()
-        body_lay.addWidget(gif_card)
+        row_gscl.addWidget(self.combo_gif_scale, 1)
+        out_lay.addLayout(row_gscl)
+
+        insp_lay.addWidget(card_out)
+        insp_lay.addStretch(1)
+        inspector_scroll.setWidget(inspector_host)
+        body_row.addWidget(inspector_scroll)
 
         main_layout.addWidget(body_w, 1)
 
@@ -21796,12 +22173,11 @@ class RecordingExportDialog(QDialog):
         bottom_w = QWidget()
         bottom_w.setObjectName("codexBottomBar")
         btn_bar = QHBoxLayout(bottom_w)
-        btn_bar.setContentsMargins(18, 12, 18, 12)
+        btn_bar.setContentsMargins(16, 10, 16, 10)
         btn_bar.setSpacing(8)
 
         self.btn_save_mp4 = QPushButton("保存 MP4")
-        self.btn_save_mp4.setObjectName("codexPrimaryBtn")
-        self.btn_save_mp4.setFixedHeight(34)
+        self.btn_save_mp4.setObjectName("recPrimaryBlue")
         self.btn_save_mp4.setCursor(Qt.PointingHandCursor)
         self.btn_save_mp4.clicked.connect(self.save_as_mp4)
         btn_bar.addWidget(self.btn_save_mp4)
@@ -21841,6 +22217,13 @@ class RecordingExportDialog(QDialog):
         self.btn_share_qr.clicked.connect(self.share_video_qr)
         btn_bar.addWidget(self.btn_share_qr)
 
+        self.export_progress = QProgressBar()
+        self.export_progress.setObjectName("recExportBar")
+        self.export_progress.setRange(0, 100)
+        self.export_progress.setFixedWidth(120)
+        self.export_progress.hide()
+        btn_bar.addWidget(self.export_progress)
+
         btn_bar.addStretch()
 
         self.btn_close = QPushButton("关闭")
@@ -21852,47 +22235,184 @@ class RecordingExportDialog(QDialog):
 
         main_layout.addWidget(bottom_w)
 
-        # 初始化视频解码器与播放定时器
+        # 初始化播放定时器
         self.play_timer = QTimer(self)
-        interval = max(10, int(1000.0 / self.fps))
-        self.play_timer.setInterval(interval)
+        self._sync_play_timer_interval()
         self.play_timer.timeout.connect(self._on_play_step)
 
         self._apply_initial_dialog_size()
         self._load_video()
+        self._sync_bg_controls_enabled()
+
+    def _sync_play_timer_interval(self):
+        spd = max(0.5, float(getattr(self.polish_cfg, "speed", 1.0) or 1.0))
+        eff_fps = max(1.0, self.fps * spd)
+        self.play_timer.setInterval(max(10, int(round(1000.0 / eff_fps))))
 
     def _apply_initial_dialog_size(self):
-        """根据视频真实宽高比设置初始弹窗尺寸，让预览区恰好贴合画面而不留黑边。"""
-        vw = int(self.info.get('width', 0) or 0)
-        vh = int(self.info.get('height', 0) or 0)
         screen = QApplication.primaryScreen()
         avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
-        chrome_w = 40
-        chrome_h = 276
-        max_stage_w = max(580, min(960, int(avail.width() * 0.80) - chrome_w))
-        max_stage_h = max(220, min(560, int(avail.height() * 0.82) - chrome_h))
+        w = min(1080, int(avail.width() * 0.86))
+        h = min(740, int(avail.height() * 0.88))
+        self.resize(max(940, w), max(600, h))
 
-        if vw > 0 and vh > 0:
-            scale = min(max_stage_w / vw, max_stage_h / vh, 1.0)
-            stage_w = int(round(vw * scale))
-            stage_h = int(round(vh * scale))
-            if stage_w < 580 and stage_h < max_stage_h:
-                up = min(580 / vw, max_stage_h / vh)
-                stage_w = int(round(vw * up))
-                stage_h = int(round(vh * up))
-            dlg_w = max(720, stage_w + chrome_w)
-            dlg_h = max(460, stage_h + chrome_h)
-        else:
-            dlg_w, dlg_h = 740, 580
+    def _sync_bg_controls_enabled(self):
+        has_bg = (self.polish_cfg.bg_preset != "none")
+        self.slider_padding.setEnabled(has_bg)
+        self.slider_radius.setEnabled(has_bg)
+        self.sw_shadow.setEnabled(has_bg)
+        self.combo_zoom_scale.setEnabled(bool(self.polish_cfg.auto_zoom))
 
-        self.resize(min(dlg_w, int(avail.width() * 0.90)), min(dlg_h, int(avail.height() * 0.90)))
+    def _toggle_demo_preset(self, checked: bool):
+        self._demo_preset_active = bool(checked)
+        widgets = (
+            self.combo_bg, self.combo_aspect, self.slider_padding, self.slider_radius,
+            self.sw_shadow, self.sw_auto_zoom, self.sw_click_ripple, self.sw_show_cursor,
+        )
+        for w in widgets:
+            w.blockSignals(True)
+        try:
+            if checked:
+                idx = self.combo_bg.findData("sunset")
+                if idx >= 0:
+                    self.combo_bg.setCurrentIndex(idx)
+                self.slider_padding.setValue(8)
+                self.slider_radius.setValue(16)
+                self.sw_shadow.setChecked(True)
+                has_clicks = bool(self.mouse_track.get("clicks"))
+                has_samples = bool(self.mouse_track.get("samples"))
+                self.sw_auto_zoom.setChecked(has_clicks)
+                self.sw_click_ripple.setChecked(has_clicks)
+                self.sw_show_cursor.setChecked(has_samples)
+                self.btn_magic_polish.setText("✨ 已开启演示美化")
+            else:
+                idx = self.combo_bg.findData("none")
+                if idx >= 0:
+                    self.combo_bg.setCurrentIndex(idx)
+                self.combo_aspect.setCurrentIndex(0)
+                self.sw_auto_zoom.setChecked(False)
+                self.sw_click_ripple.setChecked(False)
+                self.sw_show_cursor.setChecked(False)
+                self.btn_magic_polish.setText("✨ 一键演示美化")
+        finally:
+            for w in widgets:
+                w.blockSignals(False)
+        self._on_polish_option_changed()
+
+    def _on_bg_changed(self):
+        key = self.combo_bg.currentData() or "none"
+        if key == "custom":
+            fn, _ = QFileDialog.getOpenFileName(
+                self, "选择自定义背景图片", "",
+                "图片文件 (*.png *.jpg *.jpeg *.webp *.bmp);;所有文件 (*.*)",
+            )
+            if fn and os.path.isfile(fn):
+                self.polish_cfg.custom_bg_path = fn
+            elif not self.polish_cfg.custom_bg_path:
+                self.combo_bg.blockSignals(True)
+                self.combo_bg.setCurrentIndex(0)
+                self.combo_bg.blockSignals(False)
+                key = "none"
+        self._on_polish_option_changed()
+
+    def _on_polish_option_changed(self, *_args):
+        self.polish_cfg.bg_preset = str(self.combo_bg.currentData() or "none")
+        self.polish_cfg.aspect_ratio = str(self.combo_aspect.currentData() or "auto")
+        self.polish_cfg.padding_pct = int(self.slider_padding.value())
+        self.polish_cfg.corner_radius = int(self.slider_radius.value())
+        self.polish_cfg.shadow_enabled = bool(self.sw_shadow.isChecked())
+        self.polish_cfg.auto_zoom = bool(self.sw_auto_zoom.isChecked())
+        self.polish_cfg.zoom_scale = float(self.combo_zoom_scale.currentData() or 1.8)
+        self.polish_cfg.click_ripple = bool(self.sw_click_ripple.isChecked())
+        self.polish_cfg.show_cursor = bool(self.sw_show_cursor.isChecked())
+        self.polish_cfg.speed = float(self.combo_speed.currentData() or 1.0)
+
+        self.lbl_pad_val.setText(f"{self.polish_cfg.padding_pct}%")
+        self.lbl_rad_val.setText(str(self.polish_cfg.corner_radius))
+        self._sync_bg_controls_enabled()
+        self._sync_play_timer_interval()
+        self._sync_timeline_markers()
+        self._update_time_label()
+        self._render_current_frame()
+
+        any_visual = (
+            self.polish_cfg.bg_preset != "none"
+            or self.polish_cfg.auto_zoom
+            or self.polish_cfg.click_ripple
+            or self.polish_cfg.show_cursor
+        )
+        self.btn_magic_polish.blockSignals(True)
+        self.btn_magic_polish.setChecked(any_visual)
+        self.btn_magic_polish.setText("✨ 已开启演示美化" if any_visual else "✨ 一键演示美化")
+        self.btn_magic_polish.blockSignals(False)
+
+    def _sync_timeline_markers(self):
+        if self.total_frames <= 0 or self.fps <= 0:
+            self.timeline.set_markers([], [])
+            return
+        total_dur = max(0.05, self.total_frames / self.fps)
+        clicks = self.mouse_track.get("clicks") or []
+        click_fracs = [max(0.0, min(1.0, float(c["t"]) / total_dur)) for c in clicks if isinstance(c, dict) and "t" in c]
+        zoom_ranges = []
+        if self._renderer is not None and self.polish_cfg.auto_zoom:
+            for seg in self._renderer.get_zoom_segments(self.polish_cfg):
+                zoom_ranges.append((seg["start"] / total_dur, seg["end"] / total_dur))
+        self.timeline.set_markers(click_fracs, zoom_ranges)
+
+    def _on_timeline_seek(self, frame_idx: int):
+        if self.is_playing:
+            self.toggle_play()
+        self.show_frame(frame_idx)
+
+    def _on_trim_changed(self, start_idx: int, end_idx: int):
+        self.polish_cfg.trim_start = int(start_idx)
+        self.polish_cfg.trim_end = int(end_idx)
+        self._update_time_label()
+
+    def _set_trim_start_here(self):
+        if self.total_frames <= 0:
+            return
+        _, cur_e = self.polish_cfg.effective_trim(self.total_frames)
+        new_s = min(self.current_frame, cur_e)
+        self.polish_cfg.trim_start = new_s
+        self.timeline.set_trim(new_s, cur_e)
+        self._update_time_label()
+
+    def _set_trim_end_here(self):
+        if self.total_frames <= 0:
+            return
+        cur_s, _ = self.polish_cfg.effective_trim(self.total_frames)
+        new_e = max(self.current_frame, cur_s)
+        self.polish_cfg.trim_end = new_e
+        self.timeline.set_trim(cur_s, new_e)
+        self._update_time_label()
+
+    def _reset_trim(self):
+        if self.total_frames <= 0:
+            return
+        self.polish_cfg.trim_start = 0
+        self.polish_cfg.trim_end = self.total_frames - 1
+        self.timeline.set_trim(0, self.total_frames - 1)
+        self._update_time_label()
+
+    def _update_time_label(self):
+        cur_sec = int(self.current_frame / max(1.0, self.fps))
+        total_sec = int(self.total_frames / max(1.0, self.fps)) if self.total_frames > 0 else int(self.info.get('duration', 0))
+        base = f"{cur_sec // 60:02d}:{cur_sec % 60:02d} / {total_sec // 60:02d}:{total_sec % 60:02d}"
+        if self.total_frames > 0:
+            s, e = self.polish_cfg.effective_trim(self.total_frames)
+            spd = max(0.5, float(self.polish_cfg.speed or 1.0))
+            if s > 0 or e < self.total_frames - 1 or abs(spd - 1.0) > 0.01:
+                eff_sec = max(0.1, ((e - s + 1) / max(1.0, self.fps)) / spd)
+                base += f" · 导出 {eff_sec:.1f}s"
+        self.time_lbl.setText(base)
 
     def _refresh_preview_pixmap(self):
         if self._current_raw_pixmap is None or self._current_raw_pixmap.isNull():
             return
         crect = self.preview_label.contentsRect()
-        lbl_w = max(100, crect.width() - 2)
-        lbl_h = max(100, crect.height() - 2)
+        lbl_w = max(100, crect.width() - 4)
+        lbl_h = max(100, crect.height() - 4)
         dpr = float(self.preview_label.devicePixelRatioF() or 1.0)
         scaled = self._current_raw_pixmap.scaled(
             max(1, int(round(lbl_w * dpr))),
@@ -21923,15 +22443,35 @@ class RecordingExportDialog(QDialog):
                 self.preview_label.setText("无法打开录屏视频文件")
                 return
             self.total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+            src_w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH) or self.info.get('width', 0) or 320)
+            src_h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or self.info.get('height', 0) or 200)
+            dur = (self.total_frames / max(1.0, self.fps)) if self.total_frames > 0 else float(self.info.get('duration', 0) or 0)
+            self._renderer = VideoPolishRenderer(src_w, src_h, dur, mouse_track=self.mouse_track)
             if self.total_frames > 0:
-                self.slider.setRange(0, max(0, self.total_frames - 1))
+                self.timeline.set_range(self.total_frames)
+                self.polish_cfg.trim_start = 0
+                self.polish_cfg.trim_end = self.total_frames - 1
+                self._sync_timeline_markers()
                 self.show_frame(0)
             else:
-                self.slider.setRange(0, 0)
+                self.timeline.set_range(1)
                 self.preview_label.setText("视频未包含有效帧")
         except Exception as e:
             logging.error("_load_video 异常: %s", e, exc_info=True)
             self.preview_label.setText(f"视频加载出错: {e}")
+
+    def _render_current_frame(self):
+        if self._current_src_bgr is None:
+            return
+        frame = self._current_src_bgr
+        if self._renderer is not None and not self.polish_cfg.is_passthrough(self.total_frames):
+            t_sec = self.current_frame / max(1.0, self.fps)
+            frame = self._renderer.render_frame(frame, t_sec, self.polish_cfg, max_side=960, high_quality=False)
+        rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        h, w = rgb.shape[:2]
+        qimg = QImage(rgb.data, w, h, rgb.strides[0], QImage.Format_RGB888).copy()
+        self._current_raw_pixmap = QPixmap.fromImage(qimg)
+        self._refresh_preview_pixmap()
 
     def show_frame(self, frame_idx):
         if not self.cap or not self.cap.isOpened() or self.total_frames <= 0:
@@ -21943,20 +22483,10 @@ class RecordingExportDialog(QDialog):
             if not ret or frame is None:
                 return
             self.current_frame = frame_idx
-            self.slider.blockSignals(True)
-            self.slider.setValue(frame_idx)
-            self.slider.blockSignals(False)
-
-            rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            h, w, ch = rgb.shape
-            bytes_per_line = rgb.strides[0]
-            qimg = QImage(rgb.data, w, h, bytes_per_line, QImage.Format_RGB888).copy()
-            self._current_raw_pixmap = QPixmap.fromImage(qimg)
-            self._refresh_preview_pixmap()
-
-            cur_sec = int(frame_idx / self.fps)
-            total_sec = int(self.info.get('duration', 0))
-            self.time_lbl.setText(f"{cur_sec // 60:02d}:{cur_sec % 60:02d} / {total_sec // 60:02d}:{total_sec % 60:02d}")
+            self._current_src_bgr = frame
+            self.timeline.set_current_frame(frame_idx)
+            self._render_current_frame()
+            self._update_time_label()
         except Exception as e:
             logging.error("show_frame 异常: %s", e, exc_info=True)
 
@@ -21966,26 +22496,105 @@ class RecordingExportDialog(QDialog):
             self.play_timer.stop()
             self.btn_play.setText("▶ 播放")
         else:
-            if self.current_frame >= self.total_frames - 1:
-                self.current_frame = 0
+            s, e = self.polish_cfg.effective_trim(self.total_frames)
+            if self.current_frame < s or self.current_frame >= e:
+                self.show_frame(s)
             self.is_playing = True
             self.play_timer.start()
             self.btn_play.setText("⏸ 暂停")
 
     def _on_play_step(self):
-        if self.current_frame >= self.total_frames - 1:
+        s, e = self.polish_cfg.effective_trim(self.total_frames)
+        if self.current_frame >= e:
             self.toggle_play()
             return
         self.show_frame(self.current_frame + 1)
 
-    def on_slider_moved(self, value):
-        if self.is_playing:
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Space:
             self.toggle_play()
-        self.show_frame(value)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _set_export_busy(self, busy: bool, label: str = None):
+        for btn in (self.btn_save_mp4, self.btn_save_gif, self.btn_copy_gif,
+                    self.btn_pin_video, self.btn_to_drawer, self.btn_share_qr):
+            btn.setEnabled(not busy)
+        if busy:
+            self.export_progress.setValue(0)
+            self.export_progress.setFormat(f"{label or '渲染中'} %p%")
+            self.export_progress.show()
+        else:
+            self.export_progress.hide()
+
+    def _prepare_output_mp4_async(self, on_ready, action_label="渲染视频"):
+        """若未启用美化/裁剪/倍速则直接复用原视频；否则后台渲染并缓存美化 MP4 后回调。"""
+        if not self.video_path or not os.path.isfile(self.video_path):
+            QMessageBox.warning(self, "无法处理", "未找到录屏视频文件。")
+            return
+        if self.polish_cfg.is_passthrough(self.total_frames):
+            on_ready(self.video_path)
+            return
+        ckey = self.polish_cfg.cache_key(self.total_frames)
+        cached = self._polished_mp4_cache.get(ckey)
+        if cached and os.path.isfile(cached) and os.path.getsize(cached) > 0:
+            on_ready(cached)
+            return
+        if self._mp4_worker is not None and self._mp4_worker.isRunning():
+            return
+
+        os.makedirs(REC_TEMP_FOLDER, exist_ok=True)
+        dst_tmp = os.path.join(
+            REC_TEMP_FOLDER,
+            f"polished_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.mp4",
+        )
+        cfg_snap = PolishConfig(**vars(self.polish_cfg))
+        self._set_export_busy(True, action_label)
+        worker = PolishedMp4ExportWorker(self.video_path, dst_tmp, cfg_snap, mouse_track=self.mouse_track)
+        self._mp4_worker = worker
+
+        def _on_done(out_mp4, _w=worker, _k=ckey):
+            if self._dialog_closed or self._mp4_worker is not _w:
+                return
+            self._mp4_worker = None
+            self._set_export_busy(False)
+            self._temp_polish_files.add(os.path.abspath(out_mp4))
+            self._polished_mp4_cache[_k] = out_mp4
+            on_ready(out_mp4)
+
+        def _on_fail(msg, _w=worker):
+            if self._dialog_closed or self._mp4_worker is not _w:
+                return
+            self._mp4_worker = None
+            self._set_export_busy(False)
+            QMessageBox.critical(self, "渲染失败", msg or "美化视频渲染失败。")
+
+        worker.progress.connect(self.export_progress.setValue)
+        worker.done.connect(_on_done)
+        worker.failed.connect(_on_fail)
+        worker.start()
 
     def save_as_mp4(self):
-        src_kind = detect_video_container(self.video_path)
         ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+        # 启用了美化、裁剪或倍速时：始终后台渲染输出全新 MP4
+        if not self.polish_cfg.is_passthrough(self.total_frames):
+            default_name = f"ScreenRecording_Polished_{ts}.mp4"
+            out_path, _ = QFileDialog.getSaveFileName(self, "保存美化 MP4 视频", default_name, "MP4 视频 (*.mp4);;所有文件 (*.*)")
+            if not out_path:
+                return
+
+            def _copy_ready(rendered_mp4):
+                try:
+                    shutil.copyfile(rendered_mp4, out_path)
+                    QMessageBox.information(self, "导出成功", f"美化后的 MP4 视频已保存至:\n{out_path}")
+                except Exception as e:
+                    QMessageBox.critical(self, "导出失败", f"保存 MP4 视频失败: {e}")
+
+            self._prepare_output_mp4_async(_copy_ready, action_label="导出 MP4")
+            return
+
+        src_kind = detect_video_container(self.video_path)
         if src_kind == "mp4":
             default_name = f"ScreenRecording_{ts}.mp4"
             out_path, _ = QFileDialog.getSaveFileName(self, "保存 MP4 录屏视频", default_name, "MP4 视频 (*.mp4);;所有文件 (*.*)")
@@ -22022,7 +22631,6 @@ class RecordingExportDialog(QDialog):
             QMessageBox.information(self, "导出成功", f"已将录屏转码为标准 MP4 并保存至:\n{out_path}")
             return
 
-        # 转码不可用：明确提示并改按真实 .avi 容器另存，绝不把 AVI 内容伪装成 .mp4
         avi_fallback = os.path.splitext(out_path)[0] + ".avi"
         ans = QMessageBox.question(
             self,
@@ -22044,22 +22652,13 @@ class RecordingExportDialog(QDialog):
         scale_map = {"原尺寸 (100%)": 1.0, "高清 (75%)": 0.75, "适中 (50%)": 0.5, "紧凑 (33%)": 0.33}
         chosen_fps = fps_map.get(self.combo_gif_fps.currentText(), 10)
         chosen_scale = scale_map.get(self.combo_gif_scale.currentText(), 0.75)
-        gif_name = f"{os.path.splitext(os.path.basename(self.video_path))[0]}_{chosen_fps}fps_{int(chosen_scale*100)}.gif"
+        sig = hashlib.sha1(repr(self.polish_cfg.cache_key(self.total_frames)).encode("utf-8")).hexdigest()[:8]
+        gif_name = f"{os.path.splitext(os.path.basename(self.video_path))[0]}_{chosen_fps}fps_{int(chosen_scale*100)}_{sig}.gif"
         target_path = os.path.join(REC_TEMP_FOLDER, gif_name)
         return chosen_fps, chosen_scale, target_path
 
-    def _set_gif_busy(self, busy, status_text=None):
-        self.btn_save_gif.setEnabled(not busy)
-        self.btn_copy_gif.setEnabled(not busy)
-        self.combo_gif_fps.setEnabled(not busy)
-        self.combo_gif_scale.setEnabled(not busy)
-        if busy and status_text:
-            self.btn_save_gif.setText(status_text)
-        else:
-            self.btn_save_gif.setText("导出 GIF")
-
     def _run_gif_export_async(self, on_ready):
-        """在后台线程生成 GIF（已有缓存则直接回调），防止阻塞预览窗口 UI。"""
+        """在后台线程生成 GIF（自动应用当前美化/裁剪/倍速参数，已有缓存直接复用）。"""
         chosen_fps, chosen_scale, target_path = self._gif_target_spec()
         if os.path.isfile(target_path) and os.path.getsize(target_path) > 0:
             self.temp_gif_path = target_path
@@ -22069,25 +22668,36 @@ class RecordingExportDialog(QDialog):
             return
 
         self.temp_gif_path = target_path
-        self._set_gif_busy(True, "生成 GIF 中…")
-        worker = GifExportWorker(self.video_path, target_path, max_fps=chosen_fps, scale=chosen_scale)
+        self._set_export_busy(True, "生成 GIF")
+        use_polish = not self.polish_cfg.is_passthrough(self.total_frames)
+        cfg_snap = PolishConfig(**vars(self.polish_cfg)) if use_polish else None
+        worker = GifExportWorker(
+            self.video_path,
+            target_path,
+            max_fps=chosen_fps,
+            scale=chosen_scale,
+            polish_cfg=cfg_snap,
+            mouse_track=self.mouse_track if use_polish else None,
+        )
         self._gif_worker = worker
 
         def _on_done(gif_path, _w=worker):
             if self._dialog_closed or self._gif_worker is not _w:
                 return
             self._gif_worker = None
-            self._set_gif_busy(False)
+            self._set_export_busy(False)
             self.temp_gif_path = gif_path
+            self._temp_polish_files.add(os.path.abspath(gif_path))
             on_ready(gif_path)
 
         def _on_failed(err_msg, _w=worker):
             if self._dialog_closed or self._gif_worker is not _w:
                 return
             self._gif_worker = None
-            self._set_gif_busy(False)
+            self._set_export_busy(False)
             QMessageBox.critical(self, "生成失败", err_msg or "GIF 动图生成失败，请检查视频文件。")
 
+        worker.progress.connect(self.export_progress.setValue)
         worker.done.connect(_on_done)
         worker.failed.connect(_on_failed)
         worker.start()
@@ -22114,7 +22724,6 @@ class RecordingExportDialog(QDialog):
                 QMessageBox.critical(self, "生成失败", "GIF 动图生成失败，请检查视频文件。")
                 return
             try:
-                # 拷贝到独立剪贴板持久化文件（预览关闭时不删除，确保关窗后粘贴仍有效）
                 os.makedirs(REC_TEMP_FOLDER, exist_ok=True)
                 clip_gif = os.path.join(
                     REC_TEMP_FOLDER,
@@ -22135,68 +22744,71 @@ class RecordingExportDialog(QDialog):
         self._run_gif_export_async(_after_gif)
 
     def pin_video_to_desktop(self):
-        if not self.video_path or not os.path.isfile(self.video_path):
-            QMessageBox.warning(self, "无法贴图", "未找到录屏视频文件。")
-            return
-        if self.main_app_ref and hasattr(self.main_app_ref, "create_video_pin_window"):
-            vp = self.main_app_ref.create_video_pin_window(self.video_path, stage_copy=True)
-            if vp is not None:
-                self.close()
-        else:
-            try:
-                vp = VideoPinWindow(self.video_path, main_app_ref=None, owns_file=False)
-                _ACTIVE_QR_DIALOGS.append(vp)
-                self.close()
-            except Exception as e:
-                QMessageBox.warning(self, "无法贴图", f"创建视频贴图失败：{e}")
+        def _do_pin(target_path):
+            if self.main_app_ref and hasattr(self.main_app_ref, "create_video_pin_window"):
+                vp = self.main_app_ref.create_video_pin_window(target_path, stage_copy=True)
+                if vp is not None:
+                    self.close()
+            else:
+                try:
+                    vp = VideoPinWindow(target_path, main_app_ref=None, owns_file=False)
+                    _ACTIVE_QR_DIALOGS.append(vp)
+                    self.close()
+                except Exception as e:
+                    QMessageBox.warning(self, "无法贴图", f"创建视频贴图失败：{e}")
+
+        self._prepare_output_mp4_async(_do_pin, action_label="准备贴图")
 
     def save_video_to_drawer(self):
-        if not self.video_path or not os.path.isfile(self.video_path):
-            QMessageBox.warning(self, "无法存入", "未找到录屏视频文件。")
-            return
         drawer = getattr(self.main_app_ref, "pin_drawer", None) if self.main_app_ref else None
         if drawer is None:
             QMessageBox.warning(self, "无法存入", "当前未初始化贴图抽屉。")
             return
-        if not drawer.drawer_enabled:
-            drawer.set_feature_enabled(True)
-            save_settings({"drawer_hover_enabled": True})
-        if drawer.add_video_file(self.video_path, keep_open_ms=1000):
-            QMessageBox.information(self, "已收入抽屉", "录屏视频已复制到右侧贴图抽屉中，双击卡片即可置顶播放。")
+
+        def _do_drawer(target_path):
+            if not drawer.drawer_enabled:
+                drawer.set_feature_enabled(True)
+                save_settings({"drawer_hover_enabled": True})
+            if drawer.add_video_file(target_path, keep_open_ms=1000):
+                QMessageBox.information(self, "已收入抽屉", "录屏视频已复制到右侧贴图抽屉中，双击卡片即可置顶播放。")
+
+        self._prepare_output_mp4_async(_do_drawer, action_label="准备入柜")
 
     def share_video_qr(self):
-        if not self.video_path or not os.path.isfile(self.video_path):
-            QMessageBox.warning(self, "无法传输", "未找到录屏视频文件。")
-            return
-        open_video_share_qr_dialog(self.video_path, parent=self)
+        def _do_share(target_path):
+            open_video_share_qr_dialog(target_path, parent=self)
+
+        self._prepare_output_mp4_async(_do_share, action_label="准备传手机")
 
     def closeEvent(self, event):
         self._dialog_closed = True
         try:
-            if getattr(self, "_gif_worker", None) is not None:
-                try:
-                    self._gif_worker.cancel()
-                    self._gif_worker.done.disconnect()
-                    self._gif_worker.failed.disconnect()
-                except Exception:
-                    pass
-                self._gif_worker = None
+            for attr in ("_gif_worker", "_mp4_worker"):
+                w = getattr(self, attr, None)
+                if w is not None:
+                    try:
+                        w.cancel()
+                        w.done.disconnect()
+                        w.failed.disconnect()
+                    except Exception:
+                        pass
+                    setattr(self, attr, None)
             if hasattr(self, 'play_timer') and self.play_timer and self.play_timer.isActive():
                 self.play_timer.stop()
             if hasattr(self, 'cap') and self.cap and self.cap.isOpened():
                 self.cap.release()
                 self.cap = None
-            # 仅清理预览阶段未交给剪贴板的临时 GIF，保留剪贴板引用的动图文件避免关窗后粘贴失效
-            if (
-                hasattr(self, 'temp_gif_path')
-                and self.temp_gif_path
-                and os.path.abspath(self.temp_gif_path) not in getattr(self, "_clipboard_gif_paths", set())
-                and os.path.exists(self.temp_gif_path)
-            ):
-                try:
-                    os.remove(self.temp_gif_path)
-                except OSError as e:
-                    logging.debug("清理临时 GIF 文件失败: %s", e)
+            # 清理预览期间生成的未交给剪贴板的临时 GIF / 临时美化 MP4
+            to_clean = set(getattr(self, "_temp_polish_files", set()))
+            if getattr(self, "temp_gif_path", None):
+                to_clean.add(os.path.abspath(self.temp_gif_path))
+            clip_keep = getattr(self, "_clipboard_gif_paths", set())
+            for fp in to_clean:
+                if fp and fp not in clip_keep and os.path.exists(fp):
+                    try:
+                        os.remove(fp)
+                    except OSError as e:
+                        logging.debug("清理临时导出文件失败: %s", e)
         except Exception as e:
             logging.error("RecordingExportDialog closeEvent 异常: %s", e)
         super().closeEvent(event)

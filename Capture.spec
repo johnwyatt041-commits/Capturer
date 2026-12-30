@@ -30,6 +30,7 @@ hiddenimports = [
     'pin_drawer',
     'text_drawer',
     'frosted_ui',
+    'video_polish',
 ]
 
 # RapidOCR 仅收集必要的推理包与模型配置，避免 collect_all('onnxruntime'/'cv2') 带入训练/量化/Haar 级联等冗余组件
