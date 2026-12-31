@@ -121,7 +121,7 @@ def get_rapid_ocr_engine():
 from PyQt5.QtWidgets import (QApplication, QWidget, QPushButton, QHBoxLayout, QVBoxLayout,
                              QFileDialog, QLabel, QMessageBox, QDialog, QScrollArea,
                              QColorDialog, QFontDialog, QTextEdit, QPlainTextEdit, QMenu, QComboBox, QSpinBox,
-                             QSystemTrayIcon, QAction, QFrame, QSlider, QProgressBar, QToolTip,
+                             QDoubleSpinBox, QSystemTrayIcon, QAction, QFrame, QSlider, QProgressBar, QToolTip,
                              QGraphicsDropShadowEffect, QGroupBox, QGridLayout, QLineEdit, QCheckBox,
                              QStackedWidget, QSizePolicy, QAbstractButton, QButtonGroup, QShortcut,
                              QAbstractSpinBox)
@@ -219,10 +219,18 @@ from frosted_ui import FrostedBarWidget, FrostedTrayMenu, create_frosted_pixmap
 from video_polish import (
     BG_PRESETS,
     ASPECT_PRESETS,
+    VideoClip,
+    ZoomSegment,
     PolishConfig,
     MouseTrackSampler,
     VideoPolishRenderer,
     TrimTimelineBar,
+    make_default_clips,
+    split_clip_at_timeline_pos,
+    delete_clip_at_index,
+    move_clip,
+    build_default_zoom_segments,
+    evaluate_smooth_cursor,
     export_polished_mp4,
     export_polished_gif,
 )
@@ -230,7 +238,7 @@ from video_polish import (
 # ==========================================
 # 应用版本与在线更新
 # ==========================================
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.7.1"
 GITHUB_REPO = "johnwyatt041-commits/Capturer"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -2094,10 +2102,57 @@ class CodexSwitch(QAbstractButton):
 
 
 class CodexComboBox(QComboBox):
-    """WinUI 3 / Fluent 2 风格下拉选择框，自带高清细线条下箭头"""
+    """WinUI 3 / Fluent 2 风格下拉选择框，自带高清细线条下箭头并确保下拉菜单始终白底黑字清晰可见"""
+    _POPUP_VIEW_QSS = (
+        "QAbstractItemView {"
+        " background-color: #FFFFFF; color: #1B1B1B;"
+        " border: 1px solid #E5E5E5; border-radius: 6px;"
+        " padding: 3px; outline: none;"
+        " selection-background-color: #EFF6FC; selection-color: #1B1B1B;"
+        "}"
+        "QAbstractItemView::item {"
+        " background-color: #FFFFFF; color: #1B1B1B;"
+        " padding: 5px 8px; min-height: 22px; border-radius: 4px;"
+        "}"
+        "QAbstractItemView::item:hover {"
+        " background-color: #F3F4F6; color: #1B1B1B;"
+        "}"
+        "QAbstractItemView::item:selected {"
+        " background-color: #EFF6FC; color: #005FB8;"
+        "}"
+    )
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setCursor(Qt.PointingHandCursor)
+        self._apply_popup_style()
+
+    def _apply_popup_style(self):
+        v = self.view()
+        if v is None:
+            return
+        v.setStyleSheet(self._POPUP_VIEW_QSS)
+        pal = v.palette()
+        pal.setColor(QPalette.Base, QColor("#FFFFFF"))
+        pal.setColor(QPalette.Window, QColor("#FFFFFF"))
+        pal.setColor(QPalette.Text, QColor("#1B1B1B"))
+        pal.setColor(QPalette.WindowText, QColor("#1B1B1B"))
+        pal.setColor(QPalette.Highlight, QColor("#EFF6FC"))
+        pal.setColor(QPalette.HighlightedText, QColor("#005FB8"))
+        v.setPalette(pal)
+        v.setAutoFillBackground(True)
+        container = v.window()
+        if container is not None and container is not self.window():
+            container.setStyleSheet("background-color: #FFFFFF; border: 1px solid #E5E5E5; border-radius: 6px;")
+            cpal = container.palette()
+            cpal.setColor(QPalette.Window, QColor("#FFFFFF"))
+            cpal.setColor(QPalette.Base, QColor("#FFFFFF"))
+            container.setPalette(cpal)
+            container.setAutoFillBackground(True)
+
+    def showPopup(self):
+        self._apply_popup_style()
+        super().showPopup()
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -20565,10 +20620,18 @@ class ScreenRecorderThread(_ManagedQThread):
                 self.is_running = True
                 self.frame_count = 0
                 last_emitted_sec = -1
-                next_frame_time = time.time()
-                record_start_time = time.time()
+                record_start_mono = time.perf_counter()
+                next_frame_mono = record_start_mono
                 total_paused_time = 0.0
-                pause_start_time = 0.0
+                pause_start_mono = 0.0
+                pause_lock = threading.Lock()
+
+                def _recording_elapsed_sec():
+                    with pause_lock:
+                        p_acc = total_paused_time
+                        if pause_start_mono > 0.0:
+                            p_acc += (time.perf_counter() - pause_start_mono)
+                    return max(0.0, (time.perf_counter() - record_start_mono) - p_acc)
 
                 monitor = {
                     "top": cy0,
@@ -20576,55 +20639,99 @@ class ScreenRecorderThread(_ManagedQThread):
                     "width": cap_w,
                     "height": cap_h,
                 }
-                self._mouse_sampler = MouseTrackSampler(cx0, cy0, cap_w, cap_h)
+                # 独立 120 Hz 鼠标轨迹与点击采集线程，彻底解耦于抓屏与编码，避免鼠标掉帧
+                self._mouse_sampler = MouseTrackSampler(cx0, cy0, cap_w, cap_h, poll_hz=120.0)
+                self._mouse_sampler.start(_recording_elapsed_sec, is_paused_fn=lambda: self.is_paused)
 
-                while self.is_running and not self.is_stop_requested():
-                    now = time.time()
-                    if self.is_paused:
-                        if pause_start_time == 0.0:
-                            pause_start_time = now
-                        self._stop_event.wait(0.04)
-                        continue
-                    elif pause_start_time > 0.0:
-                        total_paused_time += (now - pause_start_time)
-                        pause_start_time = 0.0
+                # 独立异步编码队列：抓屏线程不等待 OpenCV VideoWriter 写盘，实测显著提升录制帧率
+                import queue as _qmod
+                enc_queue = _qmod.Queue(maxsize=8)
+                enc_error = []
 
-                    if now < next_frame_time:
-                        sleep_dur = next_frame_time - now
-                        if sleep_dur > 0.002:
-                            self._stop_event.wait(min(0.05, sleep_dur - 0.001))
-                        continue
+                def _encoder_worker():
+                    try:
+                        while True:
+                            item = enc_queue.get()
+                            if item is None:
+                                break
+                            raw_bgra, rw, rh, repeat_n = item
+                            if self.is_cancelled():
+                                continue
+                            arr = np.frombuffer(raw_bgra, dtype=np.uint8).reshape((rh, rw, 4))
+                            frame_bgr = np.ascontiguousarray(arr[:, :, :3])
+                            if scale != 1.0 or rw != out_w or rh != out_h:
+                                frame_bgr = cv2.resize(frame_bgr, (out_w, out_h), interpolation=cv2.INTER_AREA)
+                            for _ in range(repeat_n):
+                                if self.is_cancelled():
+                                    break
+                                writer.write(frame_bgr)
+                    except Exception as _enc_e:
+                        enc_error.append(_enc_e)
 
-                    sct_img = sct.grab(monitor)
-                    if self.is_stop_requested():
-                        break
-                    frame_raw = np.array(sct_img)
-                    frame_bgr = cv2.cvtColor(frame_raw, cv2.COLOR_BGRA2BGR)
+                enc_thread = threading.Thread(target=_encoder_worker, name="RecEncoderWorker", daemon=True)
+                enc_thread.start()
 
-                    if scale != 1.0 or frame_bgr.shape[1] != out_w or frame_bgr.shape[0] != out_h:
-                        frame_bgr = cv2.resize(frame_bgr, (out_w, out_h), interpolation=cv2.INTER_AREA)
+                try:
+                    while self.is_running and not self.is_stop_requested():
+                        now_m = time.perf_counter()
+                        if self.is_paused:
+                            with pause_lock:
+                                if pause_start_mono == 0.0:
+                                    pause_start_mono = now_m
+                            self._stop_event.wait(0.03)
+                            continue
+                        elif pause_start_mono > 0.0:
+                            with pause_lock:
+                                total_paused_time += (now_m - pause_start_mono)
+                                pause_start_mono = 0.0
+                            next_frame_mono = time.perf_counter()
 
-                    # 墙钟时间校准：若机器负载高导致轻微掉帧，自动平滑补偿帧，杜绝回放快进失真
-                    effective_elapsed = (time.time() - record_start_time) - total_paused_time
-                    expected_frames = max(1, int(effective_elapsed * self.fps))
-                    frames_behind = expected_frames - self.frame_count
-                    write_times = max(1, min(frames_behind, 4))
-                    for _ in range(write_times):
+                        if now_m < next_frame_mono:
+                            sleep_dur = next_frame_mono - now_m
+                            if sleep_dur > 0.002:
+                                self._stop_event.wait(min(0.03, sleep_dur - 0.001))
+                            continue
+
+                        sct_img = sct.grab(monitor)
                         if self.is_stop_requested():
                             break
-                        writer.write(frame_bgr)
-                        if self._mouse_sampler is not None:
-                            self._mouse_sampler.sample(self.frame_count / float(max(1, self.fps)))
-                        self.frame_count += 1
 
-                    next_frame_time += frame_interval
-                    if time.time() - next_frame_time > frame_interval * 2:
-                        next_frame_time = time.time()
+                        # 墙钟时间校准：按实际录制耗时推算应写帧数，杜绝回放快进或慢放失真
+                        effective_elapsed = _recording_elapsed_sec()
+                        expected_frames = max(1, int(effective_elapsed * self.fps))
+                        frames_behind = expected_frames - self.frame_count
+                        write_times = max(1, min(frames_behind, 4))
 
-                    sec = int(self.frame_count / self.fps)
-                    if sec != last_emitted_sec and not self.is_stop_requested():
-                        last_emitted_sec = sec
-                        self.time_tick.emit(sec)
+                        payload = (bytes(sct_img.bgra), int(sct_img.width), int(sct_img.height), write_times)
+                        while not self.is_stop_requested():
+                            try:
+                                enc_queue.put(payload, timeout=0.05)
+                                break
+                            except _qmod.Full:
+                                continue
+                        if self.is_stop_requested():
+                            break
+                        self.frame_count += write_times
+
+                        next_frame_mono += frame_interval
+                        cur_m = time.perf_counter()
+                        if cur_m - next_frame_mono > frame_interval * 2:
+                            next_frame_mono = cur_m
+
+                        sec = int(self.frame_count / self.fps)
+                        if sec != last_emitted_sec and not self.is_stop_requested():
+                            last_emitted_sec = sec
+                            self.time_tick.emit(sec)
+                finally:
+                    if self._mouse_sampler is not None:
+                        self._mouse_sampler.stop()
+                    try:
+                        enc_queue.put(None, timeout=1.0)
+                    except Exception:
+                        pass
+                    enc_thread.join(timeout=8.0)
+                    if enc_error and not self.is_cancelled():
+                        raise enc_error[0]
         except Exception as e:
             logging.error("录屏线程发生异常: %s", e, exc_info=True)
             if not self.is_cancelled():
@@ -21716,7 +21823,19 @@ class RecordingExportDialog(QDialog):
         self._dialog_closed = False
         self.cap = None
         self.total_frames = 0
-        self.current_frame = 0
+        self.current_frame = 0          # 当前预览显示对应的原视频源帧号
+        self.current_timeline_pos = 0   # 当前竖线在剪辑后时间轴上的帧位置
+        self._selected_clip_idx = 0
+        self._clip_undo_stack = []      # [(list[VideoClip], selected_idx, timeline_pos), ...]
+        self._cap_next_frame = 0
+        self._play_anchor_mono = 0.0
+        self._play_anchor_pos = 0
+        self._is_scrubbing = False
+        self._pending_scrub = None      # None | ("pos", out_pos) | ("src", src_frame)
+        self._last_scrub_mono = 0.0
+        self._scrub_timer = QTimer(self)
+        self._scrub_timer.setSingleShot(True)
+        self._scrub_timer.timeout.connect(self._flush_pending_scrub)
         self._current_src_bgr = None
         self._current_raw_pixmap = None
         self.fps = float(info.get('fps', 30.0) or 30.0)
@@ -21724,6 +21843,7 @@ class RecordingExportDialog(QDialog):
         self.polish_cfg = PolishConfig()
         self._renderer = None
         self._demo_preset_active = False
+        self._selected_seg_idx = -1
 
         self.setWindowTitle("屏幕录制 - 导出与美化")
         self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
@@ -21914,39 +22034,73 @@ class RecordingExportDialog(QDialog):
         self.preview_label.setMinimumSize(420, 260)
         left_col.addWidget(self.preview_label, 1)
 
-        # 可视化裁剪 & 点击缩放时间轴
+        # 剪映式多片段时间轴（可拖动竖线分割、拖边缘自由调长短、拖片段前后移动、删除片段）
         self.timeline = TrimTimelineBar()
         self.timeline.seek_requested.connect(self._on_timeline_seek)
-        self.timeline.trim_changed.connect(self._on_trim_changed)
+        self.timeline.preview_src_frame_requested.connect(self._on_preview_src_frame)
+        self.timeline.scrub_finished.connect(self._on_timeline_scrub_finished)
+        self.timeline.clip_selected.connect(self._on_clip_selected)
+        self.timeline.clip_edit_started.connect(self._push_clip_undo)
+        self.timeline.clips_changed.connect(self._on_clips_changed)
+        self.timeline.clip_context_requested.connect(self._on_clip_context_menu)
+        self.timeline.segment_selected.connect(self._on_timeline_segment_selected)
+        self.timeline.segment_timing_changed.connect(self._on_timeline_segment_timing_changed)
         left_col.addWidget(self.timeline)
 
-        # 播放 + 裁剪快捷条
+        # 播放 + 剪映式片段剪辑条
         ctrl_layout = QHBoxLayout()
         ctrl_layout.setSpacing(6)
 
         self.btn_play = QPushButton("▶ 播放")
         self.btn_play.setObjectName("recSmallBtn")
-        self.btn_play.setFixedWidth(74)
+        self.btn_play.setFixedWidth(72)
         self.btn_play.setCursor(Qt.PointingHandCursor)
         self.btn_play.clicked.connect(self.toggle_play)
         ctrl_layout.addWidget(self.btn_play)
 
-        self.btn_set_in = QPushButton("[ 设起点")
-        self.btn_set_in.setObjectName("recSmallBtn")
-        self.btn_set_in.setCursor(Qt.PointingHandCursor)
-        self.btn_set_in.clicked.connect(self._set_trim_start_here)
-        ctrl_layout.addWidget(self.btn_set_in)
+        self.btn_split_clip = QPushButton("✂ 分割")
+        self.btn_split_clip.setObjectName("recSmallBtn")
+        self.btn_split_clip.setCursor(Qt.PointingHandCursor)
+        self.btn_split_clip.setToolTip("在竖线位置将当前片段切分为两段（快捷键 S 或 Ctrl+B）")
+        self.btn_split_clip.clicked.connect(self._split_clip_at_playhead)
+        ctrl_layout.addWidget(self.btn_split_clip)
 
-        self.btn_set_out = QPushButton("设终点 ]")
-        self.btn_set_out.setObjectName("recSmallBtn")
-        self.btn_set_out.setCursor(Qt.PointingHandCursor)
-        self.btn_set_out.clicked.connect(self._set_trim_end_here)
-        ctrl_layout.addWidget(self.btn_set_out)
+        self.btn_delete_clip = QPushButton("删除片段")
+        self.btn_delete_clip.setObjectName("recSmallBtn")
+        self.btn_delete_clip.setCursor(Qt.PointingHandCursor)
+        self.btn_delete_clip.setToolTip("删除当前选中的片段（快捷键 Delete，至少保留 1 段）")
+        self.btn_delete_clip.clicked.connect(self._delete_selected_clip)
+        ctrl_layout.addWidget(self.btn_delete_clip)
 
-        self.btn_reset_trim = QPushButton("重置裁剪")
+        self.btn_move_clip_l = QPushButton("←")
+        self.btn_move_clip_l.setObjectName("recSmallBtn")
+        self.btn_move_clip_l.setFixedWidth(30)
+        self.btn_move_clip_l.setCursor(Qt.PointingHandCursor)
+        self.btn_move_clip_l.setToolTip("将选中片段向前移动（也可直接在轨道上拖动片段换位）")
+        self.btn_move_clip_l.clicked.connect(lambda: self._move_selected_clip(-1))
+        ctrl_layout.addWidget(self.btn_move_clip_l)
+
+        self.btn_move_clip_r = QPushButton("→")
+        self.btn_move_clip_r.setObjectName("recSmallBtn")
+        self.btn_move_clip_r.setFixedWidth(30)
+        self.btn_move_clip_r.setCursor(Qt.PointingHandCursor)
+        self.btn_move_clip_r.setToolTip("将选中片段向后移动（也可直接在轨道上拖动片段换位）")
+        self.btn_move_clip_r.clicked.connect(lambda: self._move_selected_clip(1))
+        ctrl_layout.addWidget(self.btn_move_clip_r)
+
+        self.btn_undo_clip = QPushButton("撤销")
+        self.btn_undo_clip.setObjectName("recSmallBtn")
+        self.btn_undo_clip.setCursor(Qt.PointingHandCursor)
+        self.btn_undo_clip.setToolTip("撤销上一次片段分割/调长短/移动/删除（Ctrl+Z）")
+        self.btn_undo_clip.setEnabled(False)
+        self.btn_undo_clip.clicked.connect(self._undo_clip_edit)
+        ctrl_layout.addWidget(self.btn_undo_clip)
+
+        self.btn_reset_trim = QPushButton("重置")
         self.btn_reset_trim.setObjectName("recSmallBtn")
         self.btn_reset_trim.setCursor(Qt.PointingHandCursor)
-        self.btn_reset_trim.clicked.connect(self._reset_trim)
+        self.btn_reset_trim.setToolTip("恢复为未剪辑的原始完整视频")
+        self.btn_reset_trim.clicked.connect(self._reset_clips)
         ctrl_layout.addWidget(self.btn_reset_trim)
 
         ctrl_layout.addStretch()
@@ -21963,10 +22117,11 @@ class RecordingExportDialog(QDialog):
         inspector_scroll.setObjectName("recInspectorScroll")
         inspector_scroll.setWidgetResizable(True)
         inspector_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        inspector_scroll.setFixedWidth(286)
+        inspector_scroll.setFixedWidth(298)
 
         inspector_host = QWidget()
-        inspector_host.setStyleSheet("background: transparent;")
+        inspector_host.setObjectName("recInspectorHost")
+        inspector_host.setStyleSheet("QWidget#recInspectorHost { background: transparent; }")
         insp_lay = QVBoxLayout(inspector_host)
         insp_lay.setContentsMargins(0, 0, 4, 0)
         insp_lay.setSpacing(8)
@@ -22051,7 +22206,7 @@ class RecordingExportDialog(QDialog):
         look_lay.addLayout(row_sh)
         insp_lay.addWidget(card_look)
 
-        # Card 2: 镜头与光标 (Auto-Zoom & Click Ripple)
+        # Card 2: 镜头与光标（逐段开关放大 / 逐段镜头跟随 / 自由调时长）
         card_cam = QFrame()
         card_cam.setObjectName("recPolishCard")
         cam_lay = QVBoxLayout(card_cam)
@@ -22062,7 +22217,7 @@ class RecordingExportDialog(QDialog):
         cam_lay.addWidget(lbl_cam)
 
         row_zoom = QHBoxLayout()
-        l_zm = QLabel("点击自动聚焦放大")
+        l_zm = QLabel("启用镜头缩放 / 跟随")
         l_zm.setObjectName("recOptLabel")
         row_zoom.addWidget(l_zm)
         row_zoom.addStretch()
@@ -22072,18 +22227,94 @@ class RecordingExportDialog(QDialog):
         row_zoom.addWidget(self.sw_auto_zoom)
         cam_lay.addLayout(row_zoom)
 
-        row_zscale = QHBoxLayout()
-        row_zscale.setSpacing(8)
-        l_zs = QLabel("缩放倍率")
-        l_zs.setObjectName("recOptLabel")
-        row_zscale.addWidget(l_zs)
+        row_seg_sel = QHBoxLayout()
+        row_seg_sel.setSpacing(6)
+        l_seg = QLabel("片段")
+        l_seg.setObjectName("recOptLabel")
+        row_seg_sel.addWidget(l_seg)
+        self.combo_zoom_seg = CodexComboBox()
+        self.combo_zoom_seg.currentIndexChanged.connect(self._on_segment_combo_changed)
+        row_seg_sel.addWidget(self.combo_zoom_seg, 1)
+        cam_lay.addLayout(row_seg_sel)
+
+        row_seg_btns = QHBoxLayout()
+        row_seg_btns.setSpacing(4)
+        self.btn_add_follow_seg = QPushButton("+ 加跟随段")
+        self.btn_add_follow_seg.setObjectName("recSmallBtn")
+        self.btn_add_follow_seg.setFixedHeight(26)
+        self.btn_add_follow_seg.setCursor(Qt.PointingHandCursor)
+        self.btn_add_follow_seg.clicked.connect(self._add_follow_segment_at_playhead)
+        row_seg_btns.addWidget(self.btn_add_follow_seg, 1)
+
+        self.btn_del_seg = QPushButton("删本段")
+        self.btn_del_seg.setObjectName("recSmallBtn")
+        self.btn_del_seg.setFixedHeight(26)
+        self.btn_del_seg.setCursor(Qt.PointingHandCursor)
+        self.btn_del_seg.clicked.connect(self._delete_selected_segment)
+        row_seg_btns.addWidget(self.btn_del_seg)
+
+        self.btn_reset_segs = QPushButton("重置")
+        self.btn_reset_segs.setObjectName("recSmallBtn")
+        self.btn_reset_segs.setFixedHeight(26)
+        self.btn_reset_segs.setCursor(Qt.PointingHandCursor)
+        self.btn_reset_segs.clicked.connect(self._reset_segments_from_clicks)
+        row_seg_btns.addWidget(self.btn_reset_segs)
+        cam_lay.addLayout(row_seg_btns)
+
+        # 单段参数区（选中片段后可自由开关本段放大、本段跟随鼠标、调持续时长与倍率）
+        self.seg_detail_box = QFrame()
+        self.seg_detail_box.setObjectName("recSegDetail")
+        self.seg_detail_box.setStyleSheet("QFrame#recSegDetail { background: #F8FAFC; border: 1px solid #E5E7EB; border-radius: 6px; }")
+        sd_lay = QVBoxLayout(self.seg_detail_box)
+        sd_lay.setContentsMargins(8, 6, 8, 6)
+        sd_lay.setSpacing(5)
+
+        row_se = QHBoxLayout()
+        l_se = QLabel("本段放大（关闭则跳过）")
+        l_se.setStyleSheet("font-size: 11.5px; color: #3F3F46; border: none; background: transparent;")
+        row_se.addWidget(l_se)
+        row_se.addStretch()
+        self.sw_seg_enabled = CodexSwitch()
+        self.sw_seg_enabled.toggled.connect(self._on_selected_segment_edited)
+        row_se.addWidget(self.sw_seg_enabled)
+        sd_lay.addLayout(row_se)
+
+        row_sf = QHBoxLayout()
+        l_sf = QLabel("本段镜头跟随鼠标")
+        l_sf.setStyleSheet("font-size: 11.5px; color: #3F3F46; border: none; background: transparent;")
+        row_sf.addWidget(l_sf)
+        row_sf.addStretch()
+        self.sw_seg_follow = CodexSwitch()
+        self.sw_seg_follow.toggled.connect(self._on_selected_segment_edited)
+        row_sf.addWidget(self.sw_seg_follow)
+        sd_lay.addLayout(row_sf)
+
+        row_sdur = QHBoxLayout()
+        row_sdur.setSpacing(6)
+        l_sd = QLabel("时长")
+        l_sd.setStyleSheet("font-size: 11.5px; color: #3F3F46; border: none; background: transparent;")
+        row_sdur.addWidget(l_sd)
+        self.spin_seg_dur = QDoubleSpinBox()
+        self.spin_seg_dur.setRange(0.3, 60.0)
+        self.spin_seg_dur.setSingleStep(0.2)
+        self.spin_seg_dur.setDecimals(1)
+        self.spin_seg_dur.setSuffix(" s")
+        self.spin_seg_dur.setFixedHeight(26)
+        self.spin_seg_dur.setStyleSheet(
+            "QDoubleSpinBox { background: #FFFFFF; color: #1B1B1B; border: 1px solid #DCDCE0; border-radius: 4px; padding: 0 6px; font-size: 11.5px; }"
+        )
+        self.spin_seg_dur.valueChanged.connect(self._on_selected_segment_edited)
+        row_sdur.addWidget(self.spin_seg_dur, 1)
+
         self.combo_zoom_scale = CodexComboBox()
-        for label, val in [("1.4x 轻度", 1.4), ("1.8x 标准", 1.8), ("2.2x 特写", 2.2)]:
+        for label, val in [("1.4x", 1.4), ("1.8x", 1.8), ("2.2x", 2.2), ("2.5x", 2.5)]:
             self.combo_zoom_scale.addItem(label, val)
         self.combo_zoom_scale.setCurrentIndex(1)
-        self.combo_zoom_scale.currentIndexChanged.connect(self._on_polish_option_changed)
-        row_zscale.addWidget(self.combo_zoom_scale, 1)
-        cam_lay.addLayout(row_zscale)
+        self.combo_zoom_scale.setFixedWidth(88)
+        self.combo_zoom_scale.currentIndexChanged.connect(self._on_selected_segment_edited)
+        row_sdur.addWidget(self.combo_zoom_scale)
+        sd_lay.addLayout(row_sdur)
+        cam_lay.addWidget(self.seg_detail_box)
 
         row_rip = QHBoxLayout()
         l_rip = QLabel("点击波纹动效")
@@ -22097,7 +22328,7 @@ class RecordingExportDialog(QDialog):
         cam_lay.addLayout(row_rip)
 
         row_cur = QHBoxLayout()
-        l_cur = QLabel("平滑增强光标")
+        l_cur = QLabel("增强矢量光标 (120Hz)")
         l_cur.setObjectName("recOptLabel")
         row_cur.addWidget(l_cur)
         row_cur.addStretch()
@@ -22108,9 +22339,9 @@ class RecordingExportDialog(QDialog):
         cam_lay.addLayout(row_cur)
 
         hint_txt = (
-            f"已捕捉 {click_cnt} 处点击，开启后自动生成平滑缩放镜头"
+            f"已捕捉 {click_cnt} 处点击 · 时间轴底轨可点击选中或拖边调时长"
             if click_cnt > 0
-            else "本次未检测到鼠标点击（仍可使用背景、裁剪与倍速）"
+            else "未检测到点击 · 可点「+ 加跟随段」自定义镜头跟随片段"
         )
         self.lbl_click_hint = QLabel(hint_txt)
         self.lbl_click_hint.setObjectName("recMutedHint")
@@ -22245,23 +22476,175 @@ class RecordingExportDialog(QDialog):
         self._sync_bg_controls_enabled()
 
     def _sync_play_timer_interval(self):
-        spd = max(0.5, float(getattr(self.polish_cfg, "speed", 1.0) or 1.0))
-        eff_fps = max(1.0, self.fps * spd)
-        self.play_timer.setInterval(max(10, int(round(1000.0 / eff_fps))))
+        # 16ms 高刷步进，内部按 perf_counter 墙钟精准对齐真实倍速，杜绝预览慢放或卡顿
+        self.play_timer.setInterval(16)
 
     def _apply_initial_dialog_size(self):
         screen = QApplication.primaryScreen()
         avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
-        w = min(1080, int(avail.width() * 0.86))
-        h = min(740, int(avail.height() * 0.88))
-        self.resize(max(940, w), max(600, h))
+        w = min(1100, int(avail.width() * 0.88))
+        h = min(760, int(avail.height() * 0.90))
+        self.resize(max(960, w), max(620, h))
 
     def _sync_bg_controls_enabled(self):
         has_bg = (self.polish_cfg.bg_preset != "none")
         self.slider_padding.setEnabled(has_bg)
         self.slider_radius.setEnabled(has_bg)
         self.sw_shadow.setEnabled(has_bg)
-        self.combo_zoom_scale.setEnabled(bool(self.polish_cfg.auto_zoom))
+        has_seg = 0 <= self._selected_seg_idx < len(self.polish_cfg.zoom_segments)
+        self.seg_detail_box.setVisible(has_seg)
+        self.btn_del_seg.setEnabled(has_seg)
+
+    def _video_duration_sec(self) -> float:
+        if self.total_frames > 0 and self.fps > 0:
+            return max(0.1, self.total_frames / self.fps)
+        return max(0.1, float(self.info.get('duration', 0) or 1.0))
+
+    def _refresh_segment_selector(self, select_idx=None):
+        segs = self.polish_cfg.zoom_segments
+        if select_idx is not None:
+            self._selected_seg_idx = select_idx if 0 <= select_idx < len(segs) else (-1 if not segs else 0)
+        elif self._selected_seg_idx >= len(segs):
+            self._selected_seg_idx = len(segs) - 1
+        elif self._selected_seg_idx < 0 and segs:
+            self._selected_seg_idx = 0
+
+        self.combo_zoom_seg.blockSignals(True)
+        self.combo_zoom_seg.clear()
+        if not segs:
+            self.combo_zoom_seg.addItem("暂无镜头片段", -1)
+        else:
+            for i, s in enumerate(segs):
+                state = "关" if not s.enabled else ("跟随" if s.follow_cursor else f"{s.scale:g}x")
+                self.combo_zoom_seg.addItem(f"#{i + 1}  {s.start:.1f}–{s.end:.1f}s ({s.duration:.1f}s) · {state}", i)
+            if 0 <= self._selected_seg_idx < len(segs):
+                self.combo_zoom_seg.setCurrentIndex(self._selected_seg_idx)
+        self.combo_zoom_seg.blockSignals(False)
+
+        self._load_selected_segment_to_controls()
+        self._sync_bg_controls_enabled()
+        self._sync_timeline_markers()
+
+    def _load_selected_segment_to_controls(self):
+        segs = self.polish_cfg.zoom_segments
+        if not (0 <= self._selected_seg_idx < len(segs)):
+            return
+        seg = segs[self._selected_seg_idx]
+        for w in (self.sw_seg_enabled, self.sw_seg_follow, self.spin_seg_dur, self.combo_zoom_scale):
+            w.blockSignals(True)
+        try:
+            self.sw_seg_enabled.setChecked(bool(seg.enabled))
+            self.sw_seg_follow.setChecked(bool(seg.follow_cursor))
+            max_d = max(0.3, round(self._video_duration_sec() - seg.start, 1))
+            self.spin_seg_dur.setMaximum(max(0.3, min(60.0, max_d)))
+            self.spin_seg_dur.setValue(round(seg.duration, 1))
+            best_idx = 1
+            best_diff = 99.0
+            for ci in range(self.combo_zoom_scale.count()):
+                dv = abs(float(self.combo_zoom_scale.itemData(ci) or 1.8) - seg.scale)
+                if dv < best_diff:
+                    best_diff = dv
+                    best_idx = ci
+            self.combo_zoom_scale.setCurrentIndex(best_idx)
+        finally:
+            for w in (self.sw_seg_enabled, self.sw_seg_follow, self.spin_seg_dur, self.combo_zoom_scale):
+                w.blockSignals(False)
+
+    def _on_segment_combo_changed(self, idx: int):
+        seg_idx = self.combo_zoom_seg.itemData(idx)
+        if seg_idx is None or int(seg_idx) < 0:
+            self._selected_seg_idx = -1
+            self._sync_bg_controls_enabled()
+            return
+        self._selected_seg_idx = int(seg_idx)
+        self._load_selected_segment_to_controls()
+        self._sync_timeline_markers()
+        seg = self.polish_cfg.zoom_segments[self._selected_seg_idx]
+        preview_t = min(seg.end, seg.start + min(0.35, seg.duration * 0.35))
+        if self.total_frames > 0 and self.fps > 0:
+            self.show_frame(int(round(preview_t * self.fps)))
+
+    def _on_timeline_segment_selected(self, seg_idx: int):
+        if 0 <= seg_idx < len(self.polish_cfg.zoom_segments):
+            self._selected_seg_idx = seg_idx
+            self.combo_zoom_seg.blockSignals(True)
+            self.combo_zoom_seg.setCurrentIndex(seg_idx)
+            self.combo_zoom_seg.blockSignals(False)
+            self._load_selected_segment_to_controls()
+            self._sync_bg_controls_enabled()
+
+    def _on_timeline_segment_timing_changed(self, seg_idx: int, new_start: float, new_end: float):
+        if 0 <= seg_idx < len(self.polish_cfg.zoom_segments):
+            self._selected_seg_idx = seg_idx
+            self._refresh_segment_selector(select_idx=seg_idx)
+            self._render_current_frame()
+
+    def _on_selected_segment_edited(self, *_args):
+        segs = self.polish_cfg.zoom_segments
+        if not (0 <= self._selected_seg_idx < len(segs)):
+            return
+        seg = segs[self._selected_seg_idx]
+        seg.enabled = bool(self.sw_seg_enabled.isChecked())
+        seg.follow_cursor = bool(self.sw_seg_follow.isChecked())
+        seg.scale = float(self.combo_zoom_scale.currentData() or 1.8)
+        dur_req = max(0.3, float(self.spin_seg_dur.value()))
+        total_dur = self._video_duration_sec()
+        seg.end = round(min(total_dur, seg.start + dur_req), 2)
+        if seg.enabled and not self.sw_auto_zoom.isChecked():
+            self.sw_auto_zoom.blockSignals(True)
+            self.sw_auto_zoom.setChecked(True)
+            self.sw_auto_zoom.blockSignals(False)
+            self.polish_cfg.auto_zoom = True
+        self._refresh_segment_selector(select_idx=self._selected_seg_idx)
+        self._render_current_frame()
+
+    def _add_follow_segment_at_playhead(self):
+        total_dur = self._video_duration_sec()
+        cur_t = self.current_frame / max(1.0, self.fps) if self.total_frames > 0 else 0.0
+        start_t = round(max(0.0, min(total_dur - 0.4, cur_t)), 2)
+        end_t = round(min(total_dur, start_t + 2.5), 2)
+        samples = self.mouse_track.get("samples") or []
+        fx, fy, vis = evaluate_smooth_cursor(start_t, samples) if samples else (0.5, 0.5, False)
+        if not vis:
+            fx, fy = 0.5, 0.5
+        new_seg = ZoomSegment(
+            seg_id=f"follow_{uuid.uuid4().hex[:6]}",
+            start=start_t,
+            end=max(start_t + 0.3, end_t),
+            scale=float(self.combo_zoom_scale.currentData() or 1.8),
+            enabled=True,
+            follow_cursor=True,
+            focus_x=fx,
+            focus_y=fy,
+            source="manual",
+        )
+        self.polish_cfg.zoom_segments.append(new_seg)
+        self.polish_cfg.zoom_segments.sort(key=lambda s: s.start)
+        new_idx = self.polish_cfg.zoom_segments.index(new_seg)
+        if not self.sw_auto_zoom.isChecked():
+            self.sw_auto_zoom.blockSignals(True)
+            self.sw_auto_zoom.setChecked(True)
+            self.sw_auto_zoom.blockSignals(False)
+            self.polish_cfg.auto_zoom = True
+        self._refresh_segment_selector(select_idx=new_idx)
+        self._on_polish_option_changed()
+
+    def _delete_selected_segment(self):
+        segs = self.polish_cfg.zoom_segments
+        if 0 <= self._selected_seg_idx < len(segs):
+            segs.pop(self._selected_seg_idx)
+            nxt = min(self._selected_seg_idx, len(segs) - 1)
+            self._refresh_segment_selector(select_idx=nxt)
+            self._render_current_frame()
+
+    def _reset_segments_from_clicks(self):
+        dur = self._video_duration_sec()
+        scale = float(self.combo_zoom_scale.currentData() or 1.8)
+        self.polish_cfg.zoom_segments = build_default_zoom_segments(
+            self.mouse_track.get("clicks") or [], dur, zoom_scale=scale
+        )
+        self._refresh_segment_selector(select_idx=0 if self.polish_cfg.zoom_segments else -1)
+        self._render_current_frame()
 
     def _toggle_demo_preset(self, checked: bool):
         self._demo_preset_active = bool(checked)
@@ -22279,9 +22662,10 @@ class RecordingExportDialog(QDialog):
                 self.slider_padding.setValue(8)
                 self.slider_radius.setValue(16)
                 self.sw_shadow.setChecked(True)
+                has_segs = bool(self.polish_cfg.zoom_segments)
                 has_clicks = bool(self.mouse_track.get("clicks"))
                 has_samples = bool(self.mouse_track.get("samples"))
-                self.sw_auto_zoom.setChecked(has_clicks)
+                self.sw_auto_zoom.setChecked(has_segs or has_clicks)
                 self.sw_click_ripple.setChecked(has_clicks)
                 self.sw_show_cursor.setChecked(has_samples)
                 self.btn_magic_polish.setText("✨ 已开启演示美化")
@@ -22331,13 +22715,16 @@ class RecordingExportDialog(QDialog):
         self.lbl_rad_val.setText(str(self.polish_cfg.corner_radius))
         self._sync_bg_controls_enabled()
         self._sync_play_timer_interval()
+        if self.is_playing:
+            self._play_anchor_mono = time.perf_counter()
+            self._play_anchor_pos = self.current_timeline_pos
         self._sync_timeline_markers()
         self._update_time_label()
         self._render_current_frame()
 
         any_visual = (
             self.polish_cfg.bg_preset != "none"
-            or self.polish_cfg.auto_zoom
+            or self.polish_cfg.has_active_zoom()
             or self.polish_cfg.click_ripple
             or self.polish_cfg.show_cursor
         )
@@ -22349,62 +22736,227 @@ class RecordingExportDialog(QDialog):
     def _sync_timeline_markers(self):
         if self.total_frames <= 0 or self.fps <= 0:
             self.timeline.set_markers([], [])
+            self.timeline.set_segments([], -1, False)
             return
         total_dur = max(0.05, self.total_frames / self.fps)
         clicks = self.mouse_track.get("clicks") or []
         click_fracs = [max(0.0, min(1.0, float(c["t"]) / total_dur)) for c in clicks if isinstance(c, dict) and "t" in c]
-        zoom_ranges = []
-        if self._renderer is not None and self.polish_cfg.auto_zoom:
-            for seg in self._renderer.get_zoom_segments(self.polish_cfg):
-                zoom_ranges.append((seg["start"] / total_dur, seg["end"] / total_dur))
-        self.timeline.set_markers(click_fracs, zoom_ranges)
+        self.timeline.set_markers(click_fracs)
+        self.timeline.set_segments(
+            self.polish_cfg.zoom_segments,
+            selected_idx=self._selected_seg_idx,
+            show_segments=bool(self.polish_cfg.auto_zoom),
+        )
 
-    def _on_timeline_seek(self, frame_idx: int):
+    def _on_timeline_seek(self, out_pos: int):
         if self.is_playing:
             self.toggle_play()
-        self.show_frame(frame_idx)
+        self._is_scrubbing = True
+        self._pending_scrub = ("pos", int(out_pos))
+        now = time.perf_counter()
+        if (now - self._last_scrub_mono) >= 0.028:
+            self._flush_pending_scrub()
+        elif not self._scrub_timer.isActive():
+            self._scrub_timer.start(25)
 
-    def _on_trim_changed(self, start_idx: int, end_idx: int):
-        self.polish_cfg.trim_start = int(start_idx)
-        self.polish_cfg.trim_end = int(end_idx)
+    def _on_preview_src_frame(self, src_frame: int):
+        if self.is_playing:
+            self.toggle_play()
+        self._is_scrubbing = True
+        self._pending_scrub = ("src", int(src_frame))
+        now = time.perf_counter()
+        if (now - self._last_scrub_mono) >= 0.028:
+            self._flush_pending_scrub()
+        elif not self._scrub_timer.isActive():
+            self._scrub_timer.start(25)
+
+    def _flush_pending_scrub(self):
+        pending = self._pending_scrub
+        if pending is None:
+            return
+        self._pending_scrub = None
+        self._last_scrub_mono = time.perf_counter()
+        kind, val = pending
+        if kind == "pos":
+            self.show_timeline_pos(val)
+        else:
+            self.show_frame(val, sync_timeline=False)
+        # 强制即时重绘预览与时间标签，防止 Windows 连续 mouseMove 饿死 WM_PAINT 导致画面卡着不动
+        self.preview_label.repaint()
+        self.time_lbl.repaint()
+
+    def _on_timeline_scrub_finished(self):
+        self._scrub_timer.stop()
+        was_pending = self._pending_scrub is not None
+        self._is_scrubbing = False
+        if was_pending:
+            self._flush_pending_scrub()
+        else:
+            self._render_current_frame()
+            self.preview_label.repaint()
+
+    def _push_clip_undo(self):
+        snap = (
+            [c.clone() for c in self.polish_cfg.clips],
+            int(self._selected_clip_idx),
+            int(self.current_timeline_pos),
+        )
+        self._clip_undo_stack.append(snap)
+        if len(self._clip_undo_stack) > 40:
+            self._clip_undo_stack.pop(0)
+        self.btn_undo_clip.setEnabled(True)
+
+    def _sync_clip_buttons(self):
+        n = len(self.polish_cfg.clips)
+        idx = self._selected_clip_idx
+        self.btn_delete_clip.setEnabled(n > 1 and 0 <= idx < n)
+        self.btn_move_clip_l.setEnabled(n > 1 and idx > 0)
+        self.btn_move_clip_r.setEnabled(n > 1 and 0 <= idx < n - 1)
+        self.btn_undo_clip.setEnabled(bool(self._clip_undo_stack))
+
+    def _on_clip_selected(self, clip_idx: int):
+        self._selected_clip_idx = clip_idx
+        self._sync_clip_buttons()
+
+    def _on_clips_changed(self, new_clips: list, selected_idx: int):
+        self.polish_cfg.clips = [c.clone() for c in (new_clips or [])]
+        self._selected_clip_idx = selected_idx
+        total_out = max(1, self.polish_cfg.timeline_length(self.total_frames))
+        self.current_timeline_pos = max(0, min(total_out - 1, self.current_timeline_pos))
+        self._sync_clip_buttons()
         self._update_time_label()
 
-    def _set_trim_start_here(self):
-        if self.total_frames <= 0:
+    def _split_clip_at_playhead(self):
+        """剪映式分割：在当前竖线所在位置将片段切开为两段独立片段。"""
+        if self.total_frames < 2 or not self.polish_cfg.clips:
             return
-        _, cur_e = self.polish_cfg.effective_trim(self.total_frames)
-        new_s = min(self.current_frame, cur_e)
-        self.polish_cfg.trim_start = new_s
-        self.timeline.set_trim(new_s, cur_e)
-        self._update_time_label()
+        if self.is_playing:
+            self.toggle_play()
+        new_clips, new_sel = split_clip_at_timeline_pos(self.polish_cfg.clips, self.current_timeline_pos)
+        if new_sel < 0:
+            QMessageBox.information(self, "无法分割", "请先把时间轴竖线拖到片段中间位置，再点击分割。")
+            return
+        self._push_clip_undo()
+        self.polish_cfg.clips = new_clips
+        self._selected_clip_idx = new_sel
+        self.timeline.set_clips(self.polish_cfg.clips, selected_idx=new_sel)
+        self.show_timeline_pos(self.current_timeline_pos)
+        self._sync_clip_buttons()
 
-    def _set_trim_end_here(self):
-        if self.total_frames <= 0:
+    def _delete_selected_clip(self):
+        """删除当前选中的片段（磁吸自动衔接其余片段）。"""
+        if len(self.polish_cfg.clips) <= 1:
             return
-        cur_s, _ = self.polish_cfg.effective_trim(self.total_frames)
-        new_e = max(self.current_frame, cur_s)
-        self.polish_cfg.trim_end = new_e
-        self.timeline.set_trim(cur_s, new_e)
-        self._update_time_label()
+        if self.is_playing:
+            self.toggle_play()
+        idx = self._selected_clip_idx
+        if not (0 <= idx < len(self.polish_cfg.clips)):
+            idx = self.timeline.selected_clip_index()
+        new_clips, new_sel = delete_clip_at_index(self.polish_cfg.clips, idx)
+        if new_sel < 0:
+            return
+        self._push_clip_undo()
+        self.polish_cfg.clips = new_clips
+        self._selected_clip_idx = new_sel
+        self.timeline.set_clips(self.polish_cfg.clips, selected_idx=new_sel)
+        total_out = max(1, self.polish_cfg.timeline_length(self.total_frames))
+        target_pos = min(self.current_timeline_pos, total_out - 1)
+        self.show_timeline_pos(target_pos)
+        self._sync_clip_buttons()
 
-    def _reset_trim(self):
+    def _move_selected_clip(self, delta: int):
+        """将当前选中片段前移（delta=-1）或后移（delta=+1）。"""
+        n = len(self.polish_cfg.clips)
+        idx = self._selected_clip_idx
+        if n <= 1 or not (0 <= idx < n):
+            return
+        dst = max(0, min(n - 1, idx + int(delta)))
+        if dst == idx:
+            return
+        if self.is_playing:
+            self.toggle_play()
+        self._push_clip_undo()
+        new_clips, new_sel = move_clip(self.polish_cfg.clips, idx, dst)
+        self.polish_cfg.clips = new_clips
+        self._selected_clip_idx = new_sel
+        self.timeline.set_clips(self.polish_cfg.clips, selected_idx=new_sel)
+        new_pos = sum(c.frame_count for c in self.polish_cfg.clips[:new_sel])
+        self.show_timeline_pos(new_pos)
+        self._sync_clip_buttons()
+
+    def _undo_clip_edit(self):
+        if not self._clip_undo_stack:
+            return
+        if self.is_playing:
+            self.toggle_play()
+        clips, sel_idx, pos = self._clip_undo_stack.pop()
+        self.polish_cfg.clips = clips
+        self._selected_clip_idx = sel_idx
+        self.timeline.set_clips(self.polish_cfg.clips, selected_idx=sel_idx)
+        self.show_timeline_pos(pos)
+        self._sync_clip_buttons()
+
+    def _reset_clips(self):
         if self.total_frames <= 0:
             return
+        if self.is_playing:
+            self.toggle_play()
+        if self.polish_cfg.clips != make_default_clips(self.total_frames):
+            self._push_clip_undo()
         self.polish_cfg.trim_start = 0
         self.polish_cfg.trim_end = self.total_frames - 1
-        self.timeline.set_trim(0, self.total_frames - 1)
-        self._update_time_label()
+        self.polish_cfg.cut_ranges = []
+        self.polish_cfg.clips = make_default_clips(self.total_frames)
+        self._selected_clip_idx = 0
+        self.timeline.set_clips(self.polish_cfg.clips, selected_idx=0)
+        self.show_timeline_pos(0)
+        self._sync_clip_buttons()
+
+    def _on_clip_context_menu(self, clip_idx: int, global_pos):
+        if not (0 <= clip_idx < len(self.polish_cfg.clips)):
+            return
+        self._selected_clip_idx = clip_idx
+        self._sync_clip_buttons()
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background: #FFFFFF; color: #1B1B1B; border: 1px solid #E5E5E5; border-radius: 6px; padding: 4px; }"
+            "QMenu::item { padding: 5px 14px; border-radius: 4px; }"
+            "QMenu::item:selected { background: #EFF6FC; color: #005FB8; }"
+            "QMenu::item:disabled { color: #A1A1AA; }"
+        )
+        act_split = menu.addAction("✂ 在竖线处分割 (S)")
+        menu.addSeparator()
+        act_left = menu.addAction("← 向前移动")
+        act_left.setEnabled(clip_idx > 0)
+        act_right = menu.addAction("→ 向后移动")
+        act_right.setEnabled(clip_idx < len(self.polish_cfg.clips) - 1)
+        menu.addSeparator()
+        act_del = menu.addAction("删除此片段 (Del)")
+        act_del.setEnabled(len(self.polish_cfg.clips) > 1)
+        chosen = menu.exec_(global_pos)
+        if chosen == act_split:
+            self._split_clip_at_playhead()
+        elif chosen == act_left:
+            self._move_selected_clip(-1)
+        elif chosen == act_right:
+            self._move_selected_clip(1)
+        elif chosen == act_del:
+            self._delete_selected_clip()
 
     def _update_time_label(self):
-        cur_sec = int(self.current_frame / max(1.0, self.fps))
-        total_sec = int(self.total_frames / max(1.0, self.fps)) if self.total_frames > 0 else int(self.info.get('duration', 0))
-        base = f"{cur_sec // 60:02d}:{cur_sec % 60:02d} / {total_sec // 60:02d}:{total_sec % 60:02d}"
+        fps = max(1.0, self.fps)
+        total_out = self.polish_cfg.timeline_length(self.total_frames) if self.total_frames > 0 else 0
+        cur_sec = int(self.current_timeline_pos / fps)
+        out_sec_int = int(total_out / fps) if total_out > 0 else int(self.info.get('duration', 0))
+        base = f"{cur_sec // 60:02d}:{cur_sec % 60:02d} / {out_sec_int // 60:02d}:{out_sec_int % 60:02d}"
         if self.total_frames > 0:
-            s, e = self.polish_cfg.effective_trim(self.total_frames)
+            n_clips = len(self.polish_cfg.effective_clips(self.total_frames))
             spd = max(0.5, float(self.polish_cfg.speed or 1.0))
-            if s > 0 or e < self.total_frames - 1 or abs(spd - 1.0) > 0.01:
-                eff_sec = max(0.1, ((e - s + 1) / max(1.0, self.fps)) / spd)
-                base += f" · 导出 {eff_sec:.1f}s"
+            eff_sec = max(0.1, (total_out / fps) / spd)
+            edited = (self.polish_cfg.kept_frame_ranges(self.total_frames) != [(0, self.total_frames - 1)]) or abs(spd - 1.0) > 0.01
+            if n_clips > 1 or edited:
+                seg_tag = f" · {n_clips}段" if n_clips > 1 else ""
+                base += f" · 导出 {eff_sec:.1f}s{seg_tag}"
         self.time_lbl.setText(base)
 
     def _refresh_preview_pixmap(self):
@@ -22447,14 +22999,25 @@ class RecordingExportDialog(QDialog):
             src_h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or self.info.get('height', 0) or 200)
             dur = (self.total_frames / max(1.0, self.fps)) if self.total_frames > 0 else float(self.info.get('duration', 0) or 0)
             self._renderer = VideoPolishRenderer(src_w, src_h, dur, mouse_track=self.mouse_track)
+            self._cap_next_frame = 0
             if self.total_frames > 0:
-                self.timeline.set_range(self.total_frames)
                 self.polish_cfg.trim_start = 0
                 self.polish_cfg.trim_end = self.total_frames - 1
-                self._sync_timeline_markers()
-                self.show_frame(0)
+                self.polish_cfg.clips = make_default_clips(self.total_frames)
+                self._selected_clip_idx = 0
+                self._clip_undo_stack.clear()
+                self.timeline.set_range(self.total_frames, duration_sec=dur, fps=self.fps)
+                self.timeline.set_clips(self.polish_cfg.clips, selected_idx=0)
+                self.polish_cfg.zoom_segments = build_default_zoom_segments(
+                    self.mouse_track.get("clicks") or [], dur, zoom_scale=self.polish_cfg.zoom_scale
+                )
+                self._refresh_segment_selector(select_idx=0 if self.polish_cfg.zoom_segments else -1)
+                self.show_timeline_pos(0)
+                self._sync_clip_buttons()
             else:
-                self.timeline.set_range(1)
+                self.timeline.set_range(1, duration_sec=1.0, fps=self.fps)
+                self._refresh_segment_selector(select_idx=-1)
+                self._sync_clip_buttons()
                 self.preview_label.setText("视频未包含有效帧")
         except Exception as e:
             logging.error("_load_video 异常: %s", e, exc_info=True)
@@ -22466,25 +23029,57 @@ class RecordingExportDialog(QDialog):
         frame = self._current_src_bgr
         if self._renderer is not None and not self.polish_cfg.is_passthrough(self.total_frames):
             t_sec = self.current_frame / max(1.0, self.fps)
-            frame = self._renderer.render_frame(frame, t_sec, self.polish_cfg, max_side=960, high_quality=False)
+            preview_side = 720 if (self.is_playing or self._is_scrubbing) else 960
+            frame = self._renderer.render_frame(frame, t_sec, self.polish_cfg, max_side=preview_side, high_quality=False)
         rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
         h, w = rgb.shape[:2]
         qimg = QImage(rgb.data, w, h, rgb.strides[0], QImage.Format_RGB888).copy()
         self._current_raw_pixmap = QPixmap.fromImage(qimg)
         self._refresh_preview_pixmap()
 
-    def show_frame(self, frame_idx):
+    def show_timeline_pos(self, out_pos: int):
+        """按剪辑后时间轴位置预览对应源帧，并同步更新竖线与选中片段高亮。"""
+        if not self.cap or not self.cap.isOpened() or self.total_frames <= 0:
+            return
+        total_out = max(1, self.polish_cfg.timeline_length(self.total_frames))
+        out_pos = max(0, min(total_out - 1, int(out_pos)))
+        clip_idx, src_frame = self.polish_cfg.timeline_pos_to_source(self.total_frames, out_pos)
+        self.current_timeline_pos = out_pos
+        if clip_idx >= 0:
+            self._selected_clip_idx = clip_idx
+            self.timeline._selected_clip = clip_idx
+        self.timeline.set_current_pos(out_pos)
+        self.show_frame(src_frame, sync_timeline=False)
+        self._sync_clip_buttons()
+
+    def show_frame(self, frame_idx, sync_timeline: bool = True):
         if not self.cap or not self.cap.isOpened() or self.total_frames <= 0:
             return
         try:
-            frame_idx = max(0, min(frame_idx, self.total_frames - 1))
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-            ret, frame = self.cap.read()
+            frame_idx = max(0, min(int(frame_idx), self.total_frames - 1))
+            # 顺序解码优化：连续播放或小幅向前跳帧直接 cap.read()，避免每帧触发 keyframe 重解码导致卡顿！
+            if frame_idx == self._cap_next_frame:
+                ret, frame = self.cap.read()
+            elif self._cap_next_frame < frame_idx <= self._cap_next_frame + 5:
+                ret, frame = False, None
+                while self._cap_next_frame <= frame_idx:
+                    ret, frame = self.cap.read()
+                    self._cap_next_frame += 1
+                    if not ret:
+                        break
+                self._cap_next_frame -= 1
+            else:
+                self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+                ret, frame = self.cap.read()
             if not ret or frame is None:
                 return
+            self._cap_next_frame = frame_idx + 1
             self.current_frame = frame_idx
             self._current_src_bgr = frame
-            self.timeline.set_current_frame(frame_idx)
+            if sync_timeline:
+                total_out = max(1, self.polish_cfg.timeline_length(self.total_frames))
+                self.current_timeline_pos = max(0, min(total_out - 1, frame_idx))
+                self.timeline.set_current_pos(self.current_timeline_pos)
             self._render_current_frame()
             self._update_time_label()
         except Exception as e:
@@ -22495,24 +23090,68 @@ class RecordingExportDialog(QDialog):
             self.is_playing = False
             self.play_timer.stop()
             self.btn_play.setText("▶ 播放")
+            self._render_current_frame()
         else:
-            s, e = self.polish_cfg.effective_trim(self.total_frames)
-            if self.current_frame < s or self.current_frame >= e:
-                self.show_frame(s)
+            total_out = self.polish_cfg.timeline_length(self.total_frames)
+            if total_out <= 0:
+                return
+            if self.current_timeline_pos >= total_out - 1:
+                self.show_timeline_pos(0)
             self.is_playing = True
+            self._play_anchor_mono = time.perf_counter()
+            self._play_anchor_pos = self.current_timeline_pos
             self.play_timer.start()
             self.btn_play.setText("⏸ 暂停")
 
     def _on_play_step(self):
-        s, e = self.polish_cfg.effective_trim(self.total_frames)
-        if self.current_frame >= e:
+        total_out = self.polish_cfg.timeline_length(self.total_frames)
+        if total_out <= 0:
             self.toggle_play()
             return
-        self.show_frame(self.current_frame + 1)
+        spd = max(0.5, float(self.polish_cfg.speed or 1.0))
+        elapsed = max(0.0, time.perf_counter() - self._play_anchor_mono)
+        target_pos = self._play_anchor_pos + int(elapsed * self.fps * spd)
+        if target_pos <= self.current_timeline_pos:
+            return
+        if target_pos >= total_out - 1:
+            self.show_timeline_pos(total_out - 1)
+            self.toggle_play()
+            return
+        self.show_timeline_pos(target_pos)
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Space:
+        if isinstance(self.focusWidget(), (QDoubleSpinBox, QLineEdit)):
+            super().keyPressEvent(event)
+            return
+        key = event.key()
+        mods = event.modifiers()
+        if key == Qt.Key_Space:
             self.toggle_play()
+            event.accept()
+            return
+        if key == Qt.Key_S or (key == Qt.Key_B and (mods & Qt.ControlModifier)):
+            self._split_clip_at_playhead()
+            event.accept()
+            return
+        if key in (Qt.Key_Delete, Qt.Key_Backspace):
+            self._delete_selected_clip()
+            event.accept()
+            return
+        if key == Qt.Key_Z and (mods & Qt.ControlModifier):
+            self._undo_clip_edit()
+            event.accept()
+            return
+        if key == Qt.Key_Left:
+            if self.is_playing:
+                self.toggle_play()
+            self.show_timeline_pos(max(0, self.current_timeline_pos - 1))
+            event.accept()
+            return
+        if key == Qt.Key_Right:
+            if self.is_playing:
+                self.toggle_play()
+            total_out = max(1, self.polish_cfg.timeline_length(self.total_frames))
+            self.show_timeline_pos(min(total_out - 1, self.current_timeline_pos + 1))
             event.accept()
             return
         super().keyPressEvent(event)
@@ -22549,7 +23188,7 @@ class RecordingExportDialog(QDialog):
             REC_TEMP_FOLDER,
             f"polished_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.mp4",
         )
-        cfg_snap = PolishConfig(**vars(self.polish_cfg))
+        cfg_snap = self.polish_cfg.clone()
         self._set_export_busy(True, action_label)
         worker = PolishedMp4ExportWorker(self.video_path, dst_tmp, cfg_snap, mouse_track=self.mouse_track)
         self._mp4_worker = worker
@@ -22670,7 +23309,7 @@ class RecordingExportDialog(QDialog):
         self.temp_gif_path = target_path
         self._set_export_busy(True, "生成 GIF")
         use_polish = not self.polish_cfg.is_passthrough(self.total_frames)
-        cfg_snap = PolishConfig(**vars(self.polish_cfg)) if use_polish else None
+        cfg_snap = self.polish_cfg.clone() if use_polish else None
         worker = GifExportWorker(
             self.video_path,
             target_path,
@@ -22793,6 +23432,8 @@ class RecordingExportDialog(QDialog):
                     except Exception:
                         pass
                     setattr(self, attr, None)
+            if hasattr(self, '_scrub_timer') and self._scrub_timer and self._scrub_timer.isActive():
+                self._scrub_timer.stop()
             if hasattr(self, 'play_timer') and self.play_timer and self.play_timer.isActive():
                 self.play_timer.stop()
             if hasattr(self, 'cap') and self.cap and self.cap.isOpened():

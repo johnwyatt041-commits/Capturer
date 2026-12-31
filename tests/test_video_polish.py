@@ -189,16 +189,212 @@ class TestVideoPolishSchemeA(unittest.TestCase):
                 self.assertTrue(dlg.polish_cfg.click_ripple)
                 self.assertTrue(dlg.polish_cfg.show_cursor)
 
-                # Trim controls update bounds cleanly
-                dlg.show_frame(5)
-                dlg._set_trim_start_here()
-                dlg.show_frame(18)
-                dlg._set_trim_end_here()
-                self.assertEqual(dlg.timeline.trim_bounds(), (5, 18))
-                self.assertEqual(dlg.polish_cfg.effective_trim(dlg.total_frames), (5, 18))
+                # CapCut clip split + independent trim + reset update bounds cleanly
+                dlg.show_timeline_pos(8)
+                dlg._split_clip_at_playhead()
+                self.assertEqual(len(dlg.polish_cfg.clips), 2)
+                dlg.polish_cfg.clips[0].src_start = 3
+                dlg.polish_cfg.clips[1].src_end = 18
+                self.assertEqual(dlg.polish_cfg.kept_frame_ranges(dlg.total_frames), [(3, 7), (8, 18)])
 
-                dlg._reset_trim()
-                self.assertEqual(dlg.timeline.trim_bounds(), (0, 23))
+                dlg._reset_clips()
+                self.assertEqual(dlg.polish_cfg.kept_frame_ranges(dlg.total_frames), [(0, 23)])
+
+                # Per-segment toggle: disable click #1 -> no zoom during click #1
+                self.assertEqual(len(dlg.polish_cfg.zoom_segments), 1)
+                dlg.sw_seg_enabled.setChecked(False)
+                self.assertFalse(dlg.polish_cfg.zoom_segments[0].enabled)
+                s_dis, _, _ = vp.evaluate_camera(0.8, dlg.polish_cfg.zoom_segments)
+                self.assertAlmostEqual(s_dis, 1.0, places=3)
+
+                # Add manual cursor-follow segment at playhead and adjust duration
+                dlg.show_frame(12)
+                dlg._add_follow_segment_at_playhead()
+                self.assertEqual(len(dlg.polish_cfg.zoom_segments), 2)
+                follow_seg = [s for s in dlg.polish_cfg.zoom_segments if s.source == "manual"][0]
+                self.assertTrue(follow_seg.follow_cursor)
+                self.assertTrue(follow_seg.enabled)
+
+                dlg.spin_seg_dur.setValue(0.8)
+                self.assertAlmostEqual(follow_seg.duration, 0.8, delta=0.15)
+            finally:
+                dlg.close()
+
+    def test_openscreen_deadzone_follow_and_120hz_mouse_sampler(self):
+        # 1) OpenScreen dead-zone camera follow: stays steady inside central 50%, pans when cursor leaves
+        samples = [
+            (0.0, 0.50, 0.50, True),
+            (0.1, 0.52, 0.51, True),  # tiny jitter inside dead-zone -> camera barely moves
+            (0.2, 0.53, 0.49, True),
+            (0.5, 0.90, 0.85, True),  # far outside dead-zone -> camera pans smoothly toward right-bottom
+            (0.8, 0.92, 0.88, True),
+            (1.2, 0.92, 0.88, True),
+        ]
+        path = vp.build_follow_view_path(samples, 0.0, 1.2, scale=2.0, init_xy=(0.5, 0.5))
+        cx_jitter, cy_jitter, _ = vp._sample_track_linear(path, 0.2)
+        self.assertAlmostEqual(cx_jitter, 0.50, delta=0.01)
+        self.assertAlmostEqual(cy_jitter, 0.50, delta=0.01)
+        cx_panned, cy_panned, _ = vp._sample_track_linear(path, 1.2)
+        self.assertGreater(cx_panned, 0.62)
+        self.assertGreater(cy_panned, 0.60)
+        # Clamped so zoomed 2.0x viewport (half_view=0.25) never exceeds [0.25, 0.75]
+        self.assertLessEqual(cx_panned, 0.751)
+        self.assertLessEqual(cy_panned, 0.751)
+
+        # 2) Per-segment selective zoom: segment 1 disabled, segment 2 enabled with follow
+        segs = [
+            vp.ZoomSegment("s1", start=0.0, end=1.0, scale=2.0, enabled=False, follow_cursor=False, focus_x=0.2, focus_y=0.2),
+            vp.ZoomSegment("s2", start=1.5, end=3.5, scale=2.0, enabled=True, follow_cursor=True, focus_x=0.5, focus_y=0.5),
+        ]
+        s_off, _, _ = vp.evaluate_camera(0.5, segs, samples)
+        self.assertAlmostEqual(s_off, 1.0, places=3)
+        s_on, _, _ = vp.evaluate_camera(2.5, segs, samples)
+        self.assertAlmostEqual(s_on, 2.0, delta=0.05)
+
+        # 3) 120Hz background MouseTrackSampler thread gathers high-frequency samples cleanly
+        import time
+        sampler = vp.MouseTrackSampler(0, 0, 1920, 1080, poll_hz=120.0)
+        t0 = time.perf_counter()
+        sampler.start(lambda: time.perf_counter() - t0)
+        time.sleep(0.25)
+        sampler.stop()
+        data = sampler.to_dict()
+        if sys.platform == "win32":
+            self.assertGreaterEqual(len(data["samples"]), 12)
+
+    def test_capcut_nle_split_trim_reorder_delete_and_combo_popup_style(self):
+        # 1) Pure NLE clip operations: split -> independent trim -> reorder -> delete
+        clips = vp.make_default_clips(30)
+        self.assertEqual([(c.src_start, c.src_end) for c in clips], [(0, 29)])
+
+        # Split at frame 10 -> [0..9], [10..29]
+        clips, sel = vp.split_clip_at_timeline_pos(clips, 10)
+        self.assertEqual(sel, 1)
+        self.assertEqual([(c.src_start, c.src_end) for c in clips], [(0, 9), (10, 29)])
+
+        # Split second clip at timeline pos 20 -> [0..9], [10..19], [20..29]
+        clips, sel = vp.split_clip_at_timeline_pos(clips, 20)
+        self.assertEqual(sel, 2)
+        self.assertEqual([(c.src_start, c.src_end) for c in clips], [(0, 9), (10, 19), (20, 29)])
+
+        # Delete middle clip [10..19] -> [0..9], [20..29]
+        clips, sel = vp.delete_clip_at_index(clips, 1)
+        self.assertEqual(sel, 1)
+        self.assertEqual([(c.src_start, c.src_end) for c in clips], [(0, 9), (20, 29)])
+
+        # Reorder: move clip 1 ([20..29]) BEFORE clip 0 ([0..9]) -> [(20, 29), (0, 9)]
+        clips, sel = vp.move_clip(clips, 1, 0)
+        self.assertEqual(sel, 0)
+        self.assertEqual([(c.src_start, c.src_end) for c in clips], [(20, 29), (0, 9)])
+
+        # Independently trim clip 0 shorter ([22..28]) and clip 1 ([1..7])
+        clips[0].src_start = 22
+        clips[0].src_end = 28
+        clips[1].src_start = 1
+        clips[1].src_end = 7
+
+        cfg = vp.PolishConfig(bg_preset="none", clips=clips, speed=1.0)
+        self.assertEqual(cfg.kept_frame_ranges(30), [(22, 28), (1, 7)])
+        self.assertEqual(cfg.timeline_length(30), 14)
+        self.assertEqual(cfg.timeline_pos_to_source(30, 0), (0, 22))
+        self.assertEqual(cfg.timeline_pos_to_source(30, 7), (1, 1))
+        self.assertFalse(cfg.is_passthrough(30))
+
+        # 2) Export MP4 + GIF with reordered & deleted clips: verify actual pixel color order!
+        # Frames 0..9 = BLUE (255,0,0), 10..19 = RED (0,0,255, DELETED), 20..29 = GREEN (0,255,0, MOVED FIRST!)
+        with tempfile.TemporaryDirectory() as td:
+            src_mp4 = os.path.join(td, "colored.mp4")
+            dst_mp4 = os.path.join(td, "reordered.mp4")
+            dst_gif = os.path.join(td, "reordered.gif")
+            writer = cv2.VideoWriter(src_mp4, cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (160, 120))
+            for i in range(30):
+                if i < 10:
+                    col = (255, 0, 0)   # BLUE
+                elif i < 20:
+                    col = (0, 0, 255)   # RED (will be deleted)
+                else:
+                    col = (0, 255, 0)   # GREEN (will be moved first)
+                writer.write(np.full((120, 160, 3), col, dtype=np.uint8))
+            writer.release()
+
+            self.assertTrue(vp.export_polished_mp4(src_mp4, dst_mp4, cfg))
+            cap = cv2.VideoCapture(dst_mp4)
+            out_frames = []
+            try:
+                while True:
+                    ret, frm = cap.read()
+                    if not ret:
+                        break
+                    out_frames.append(frm)
+            finally:
+                cap.release()
+            self.assertEqual(len(out_frames), 14)
+            # First 7 frames must be GREEN (moved before BLUE), last 7 must be BLUE, zero RED!
+            for frm in out_frames[:7]:
+                m = frm.mean(axis=(0, 1))
+                self.assertGreater(m[1], 180.0)
+                self.assertLess(m[2], 60.0)
+            for frm in out_frames[7:]:
+                m = frm.mean(axis=(0, 1))
+                self.assertGreater(m[0], 180.0)
+                self.assertLess(m[2], 60.0)
+
+            self.assertTrue(vp.export_polished_gif(src_mp4, dst_gif, cfg, max_fps=10, scale=0.5))
+            self.assertTrue(os.path.isfile(dst_gif) and os.path.getsize(dst_gif) > 0)
+
+            # 3) Dialog UI CapCut split / delete / reorder / undo / reset + CodexComboBox white popup
+            dlg = capture.RecordingExportDialog({
+                "video_path": src_mp4, "fps": 15.0, "duration": 2.0,
+                "width": 160, "height": 120, "frame_count": 30, "quality_name": "原画",
+            })
+            try:
+                bg_view = dlg.combo_bg.view()
+                self.assertEqual(bg_view.palette().color(bg_view.palette().Base).name().lower(), "#ffffff")
+                self.assertEqual(bg_view.palette().color(bg_view.palette().Text).name().lower(), "#1b1b1b")
+                self.assertIn("#FFFFFF", bg_view.styleSheet())
+
+                # Move playhead to 10 -> split -> 2 clips; move to 20 -> split -> 3 clips
+                dlg.show_timeline_pos(10)
+                dlg._split_clip_at_playhead()
+                self.assertEqual(len(dlg.polish_cfg.clips), 2)
+                dlg.show_timeline_pos(20)
+                dlg._split_clip_at_playhead()
+                self.assertEqual(len(dlg.polish_cfg.clips), 3)
+
+                # Delete middle clip (index 1) -> 2 clips left
+                dlg._on_clip_selected(1)
+                dlg._delete_selected_clip()
+                self.assertEqual(len(dlg.polish_cfg.clips), 2)
+                self.assertEqual([(c.src_start, c.src_end) for c in dlg.polish_cfg.clips], [(0, 9), (20, 29)])
+
+                # Move clip 1 left -> swapped order [(20, 29), (0, 9)]
+                dlg._on_clip_selected(1)
+                dlg._move_selected_clip(-1)
+                self.assertEqual([(c.src_start, c.src_end) for c in dlg.polish_cfg.clips], [(20, 29), (0, 9)])
+
+                # Undo move -> back to [(0, 9), (20, 29)]
+                dlg._undo_clip_edit()
+                self.assertEqual([(c.src_start, c.src_end) for c in dlg.polish_cfg.clips], [(0, 9), (20, 29)])
+
+                # Reset -> back to 1 full clip [(0, 29)]
+                dlg._reset_clips()
+                self.assertEqual([(c.src_start, c.src_end) for c in dlg.polish_cfg.clips], [(0, 29)])
+
+                # Dragging vertical playhead line at pos=0 (even on clip lane y=30) must grab playhead & update preview live
+                from PyQt5.QtCore import Qt, QPoint
+                from PyQt5.QtGui import QMouseEvent
+                dlg.resize(1000, 680)
+                tl = dlg.timeline
+                tl.resize(700, 74)
+                px0 = int(tl._out_pos_to_x(0))
+                tl.mousePressEvent(QMouseEvent(QMouseEvent.MouseButtonPress, QPoint(px0, 30), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+                self.assertEqual(tl._drag_mode, "playhead")
+                mid_x = int(tl._out_pos_to_x(25))
+                tl.mouseMoveEvent(QMouseEvent(QMouseEvent.MouseMove, QPoint(mid_x, 30), Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+                tl.mouseReleaseEvent(QMouseEvent(QMouseEvent.MouseButtonRelease, QPoint(mid_x, 30), Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+                self.assertGreaterEqual(dlg.current_frame, 20)
+                # Frame >= 20 is GREEN in our synthetic video -> preview frame must have updated to GREEN!
+                self.assertGreater(dlg._current_src_bgr.mean(axis=(0, 1))[1], 180.0)
             finally:
                 dlg.close()
 
