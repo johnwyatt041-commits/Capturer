@@ -124,7 +124,7 @@ from PyQt5.QtWidgets import (QApplication, QWidget, QPushButton, QHBoxLayout, QV
                              QDoubleSpinBox, QSystemTrayIcon, QAction, QFrame, QSlider, QProgressBar, QToolTip,
                              QGraphicsDropShadowEffect, QGroupBox, QGridLayout, QLineEdit, QCheckBox,
                              QStackedWidget, QSizePolicy, QAbstractButton, QButtonGroup, QShortcut,
-                             QAbstractSpinBox)
+                             QAbstractSpinBox, QSizeGrip)
 from PyQt5.QtCore import (Qt, QRect, QPoint, QSize, QThread, pyqtSignal, QSharedMemory, QTimer,
                           QAbstractNativeEventFilter, QObject, QUrl, QMimeData, QPointF, QRectF,
                           QPropertyAnimation, QEasingCurve, pyqtProperty, QEvent, QEventLoop,
@@ -215,7 +215,7 @@ from pin_drawer import (
     _extract_pixmaps_from_mimedata,
 )
 from text_drawer import TextDrawerWindow
-from frosted_ui import FrostedBarWidget, FrostedTrayMenu, create_frosted_pixmap
+from frosted_ui import FrostedBarWidget, FrostedTrayMenu, RoundedMenu, create_frosted_pixmap, create_menu_icon, MODERN_MENU_QSS
 from video_polish import (
     BG_PRESETS,
     ASPECT_PRESETS,
@@ -238,7 +238,7 @@ from video_polish import (
 # ==========================================
 # 应用版本与在线更新
 # ==========================================
-APP_VERSION = "1.7.1"
+APP_VERSION = "1.7.2"
 GITHUB_REPO = "johnwyatt041-commits/Capturer"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -2039,11 +2039,11 @@ def _create_codex_icon(name, color="#52525B", size=16):
 
 
 class CodexSwitch(QAbstractButton):
-    """WinUI 3 / Fluent 2 ToggleSwitch 胶囊开关控件，兼容 QCheckBox 的 isChecked/setChecked 接口"""
+    """Antigravity / 现代胶囊开关控件，兼容 QCheckBox 的 isChecked/setChecked 接口"""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setCheckable(True)
-        self.setFixedSize(40, 20)
+        self.setFixedSize(42, 22)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.TabFocus)
         self._knob_pos = 0.0
@@ -2080,24 +2080,19 @@ class CodexSwitch(QAbstractButton):
         hovered = self.underMouse()
 
         if checked:
-            track_color = QColor("#196FBF") if hovered else QColor("#005FB8")
-            p.setPen(Qt.NoPen)
-            p.setBrush(track_color)
-            p.drawRoundedRect(QRectF(0.0, 0.0, 40.0, 20.0), 10.0, 10.0)
-            knob_color = QColor("#FFFFFF")
+            track_color = QColor("#3375E2") if hovered else QColor("#4185F1")
         else:
-            track_color = QColor("#F0F0F0") if hovered else QColor("#FAFAFA")
-            border_color = QColor("#606060") if hovered else QColor("#868686")
-            p.setPen(QPen(border_color, 1.0))
-            p.setBrush(track_color)
-            p.drawRoundedRect(QRectF(0.5, 0.5, 39.0, 19.0), 9.5, 9.5)
-            knob_color = QColor("#454545") if hovered else QColor("#5C5C5C")
-
-        knob_d = 13.0 if hovered else 12.0
-        knob_cx = 10.0 + self._knob_pos * 20.0
-        knob_cy = 10.0
+            track_color = QColor("#C4C9D2") if hovered else QColor("#D5D9E0")
         p.setPen(Qt.NoPen)
-        p.setBrush(knob_color)
+        p.setBrush(track_color)
+        p.drawRoundedRect(QRectF(0.0, 0.0, 42.0, 22.0), 11.0, 11.0)
+
+        knob_d = 17.0
+        knob_cx = 11.0 + self._knob_pos * 20.0
+        knob_cy = 11.0
+        p.setBrush(QColor(15, 23, 42, 26))
+        p.drawEllipse(QPointF(knob_cx, knob_cy + 0.7), knob_d / 2.0, knob_d / 2.0)
+        p.setBrush(QColor("#FFFFFF"))
         p.drawEllipse(QPointF(knob_cx, knob_cy), knob_d / 2.0, knob_d / 2.0)
 
 
@@ -2118,7 +2113,7 @@ class CodexComboBox(QComboBox):
         " background-color: #F3F4F6; color: #1B1B1B;"
         "}"
         "QAbstractItemView::item:selected {"
-        " background-color: #EFF6FC; color: #005FB8;"
+        " background-color: #EFF5FF; color: #4185F1;"
         "}"
     )
 
@@ -2137,8 +2132,8 @@ class CodexComboBox(QComboBox):
         pal.setColor(QPalette.Window, QColor("#FFFFFF"))
         pal.setColor(QPalette.Text, QColor("#1B1B1B"))
         pal.setColor(QPalette.WindowText, QColor("#1B1B1B"))
-        pal.setColor(QPalette.Highlight, QColor("#EFF6FC"))
-        pal.setColor(QPalette.HighlightedText, QColor("#005FB8"))
+        pal.setColor(QPalette.Highlight, QColor("#EFF5FF"))
+        pal.setColor(QPalette.HighlightedText, QColor("#4185F1"))
         v.setPalette(pal)
         v.setAutoFillBackground(True)
         container = v.window()
@@ -2164,65 +2159,268 @@ class CodexComboBox(QComboBox):
         p.drawPolyline(QPointF(cx - 3.6, cy - 1.6), QPointF(cx, cy + 2.0), QPointF(cx + 3.6, cy - 1.6))
 
 
-class CodexSlider(QSlider):
-    """WinUI 3 / Fluent 2 矢量滑动条（双层白环+主题蓝内点滑块）"""
-    def __init__(self, orientation=Qt.Horizontal, parent=None):
-        super().__init__(orientation, parent)
-        self.setFixedHeight(22)
-        self.setCursor(Qt.PointingHandCursor)
+class _SliderBubbleTooltip(QWidget):
+    """滑块上方悬浮深色数值气泡（仿现代音量条 68% 气泡样式，带向下小三角）"""
+    def __init__(self):
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self._text = ""
+
+    def set_text_and_anchor(self, text: str, anchor_global: QPoint):
+        self._text = str(text)
+        fm = self.fontMetrics()
+        f = self.font()
+        f.setPointSize(9)
+        f.setWeight(QFont.DemiBold)
+        self.setFont(f)
+        fm = self.fontMetrics()
+        tw = fm.horizontalAdvance(self._text)
+        bw = max(38, tw + 18)
+        bh = 24
+        tip_h = 5
+        self.setFixedSize(bw + 4, bh + tip_h + 4)
+        self.move(int(anchor_global.x() - self.width() / 2), int(anchor_global.y() - self.height() - 4))
+        self.update()
+        if not self.isVisible():
+            self.show()
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        pad_x = 9.0
+        bw = self.width() - 4.0
+        bh = self.height() - 9.0
+        rect = QRectF(2.0, 2.0, bw, bh)
+        cx = self.width() / 2.0
+
+        path = QPainterPath()
+        path.addRoundedRect(rect, 7.0, 7.0)
+        tri = QPainterPath()
+        tri.moveTo(cx - 4.5, rect.bottom() - 0.5)
+        tri.lineTo(cx, rect.bottom() + 4.8)
+        tri.lineTo(cx + 4.5, rect.bottom() - 0.5)
+        tri.closeSubpath()
+        path = path.united(tri)
+
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#243042"))
+        p.drawPath(path)
+
+        p.setPen(QColor("#F8FAFC"))
+        p.drawText(rect, Qt.AlignCenter, self._text)
+
+
+class CodexSlider(QSlider):
+    """现代浅灰底 + #4185F1 柔光蓝轨 + 白色浮起灰心圆滑块（悬停/拖动自动弹出深色数值气泡）"""
+    def __init__(self, orientation=Qt.Horizontal, parent=None, value_formatter=None):
+        super().__init__(orientation, parent)
+        self.setFixedHeight(26)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMouseTracking(True)
+        self._value_formatter = value_formatter
+        self._bubble = None
+        self._dragging = False
+        self.valueChanged.connect(self._on_val_changed)
+
+    def set_value_formatter(self, fn):
+        self._value_formatter = fn
+
+    def _thumb_cx(self) -> float:
+        pad_x = 10.0
+        track_w = max(10.0, float(self.width()) - 2.0 * pad_x)
+        span = max(1, self.maximum() - self.minimum())
+        ratio = max(0.0, min(1.0, float(self.value() - self.minimum()) / float(span)))
+        return pad_x + ratio * track_w
+
+    def _format_val(self) -> str:
+        v = self.value()
+        if callable(self._value_formatter):
+            return str(self._value_formatter(v))
+        return str(v)
+
+    def _show_bubble(self):
+        if not self.isVisible() or not self.isEnabled():
+            return
+        if self._bubble is None:
+            self._bubble = _SliderBubbleTooltip()
+        anchor = self.mapToGlobal(QPoint(int(round(self._thumb_cx())), 4))
+        self._bubble.set_text_and_anchor(self._format_val(), anchor)
+
+    def _hide_bubble(self):
+        if self._bubble is not None:
+            self._bubble.hide()
+
+    def _on_val_changed(self, _v):
+        if self._dragging or self.underMouse():
+            self._show_bubble()
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self._show_bubble()
+        self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if not self._dragging:
+            self._hide_bubble()
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._dragging = True
+        super().mousePressEvent(event)
+        if self._dragging:
+            self._show_bubble()
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        self._dragging = False
+        if not self.underMouse():
+            self._hide_bubble()
+
+    def hideEvent(self, event):
+        self._dragging = False
+        self._hide_bubble()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pad_x = 10.0
         track_w = max(10.0, float(self.width()) - 2.0 * pad_x)
         cy = self.height() / 2.0
+        track_h = 6.0
 
-        # 底层细轨道
+        # 浅灰圆润底轨
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#C5C5C5"))
-        p.drawRoundedRect(QRectF(pad_x, cy - 2.0, track_w, 4.0), 2.0, 2.0)
+        p.setBrush(QColor("#E5E7EB"))
+        p.drawRoundedRect(QRectF(pad_x, cy - track_h / 2.0, track_w, track_h), track_h / 2.0, track_h / 2.0)
 
         span = max(1, self.maximum() - self.minimum())
         ratio = max(0.0, min(1.0, float(self.value() - self.minimum()) / float(span)))
         fill_w = ratio * track_w
 
-        # Fluent Accent 激活轨道
+        # 统一主题蓝 #4185F1 激活轨 + 柔光外晕
         if fill_w > 0.5:
-            p.setBrush(QColor("#005FB8"))
-            p.drawRoundedRect(QRectF(pad_x, cy - 2.0, fill_w, 4.0), 2.0, 2.0)
+            p.setBrush(QColor(65, 133, 241, 40))
+            p.drawRoundedRect(
+                QRectF(pad_x - 1.0, cy - track_h / 2.0 - 1.8, fill_w + 2.0, track_h + 3.6),
+                (track_h + 3.6) / 2.0,
+                (track_h + 3.6) / 2.0,
+            )
+            p.setBrush(QColor("#4185F1"))
+            p.drawRoundedRect(QRectF(pad_x, cy - track_h / 2.0, fill_w, track_h), track_h / 2.0, track_h / 2.0)
 
-        # WinUI 3 双层圆形滑块（白底细边 + 蓝色中心圆点）
+        # 白色浮起圆形滑块 + 柔和底阴影 + 居中浅灰圆点（1:1 参照图示）
         cx = pad_x + fill_w
-        hovered = self.underMouse()
-        outer_r = 8.5
-        inner_r = 5.4 if hovered else 4.5
-        p.setBrush(QColor(0, 0, 0, 22))
-        p.drawEllipse(QPointF(cx, cy + 0.8), outer_r, outer_r)
+        hovered = self.underMouse() or self._dragging
+        outer_r = 9.2 if hovered else 8.8
+        inner_r = 2.9
+        p.setBrush(QColor(15, 23, 42, 22))
+        p.drawEllipse(QPointF(cx, cy + 1.4), outer_r + 0.6, outer_r + 0.6)
+        p.setBrush(QColor(15, 23, 42, 14))
+        p.drawEllipse(QPointF(cx, cy + 2.2), outer_r + 1.4, outer_r + 1.4)
+
         p.setBrush(QColor("#FFFFFF"))
-        p.setPen(QPen(QColor("#D1D1D1"), 1.0))
+        p.setPen(QPen(QColor("#E2E6EC"), 0.9))
         p.drawEllipse(QPointF(cx, cy), outer_r, outer_r)
+
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#196FBF") if hovered else QColor("#005FB8"))
+        p.setBrush(QColor("#C8CDD5"))
         p.drawEllipse(QPointF(cx, cy), inner_r, inner_r)
 
 
-class CodexCard(QFrame):
-    """WinUI 3 Gallery SettingsCard 分组容器：逐行独立圆角白卡 + 4px 间距"""
+class AgSegmentedControl(QFrame):
+    """Antigravity 风格胶囊分段选择器，兼容 QComboBox 的 addItem/addItems/currentIndex/setCurrentIndex/currentData/findData 接口"""
+    currentIndexChanged = pyqtSignal(int)
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setObjectName("fluentCardGroup")
+        self.setObjectName("agSegmentedWrap")
+        self.setFixedHeight(34)
+        self.setStyleSheet(
+            "QFrame#agSegmentedWrap { background: #F1F3F5; border: 1px solid #E5E7EB; border-radius: 16px; }"
+            "QPushButton[agSeg='true'] { background: transparent; border: 1px solid transparent; border-radius: 12px; "
+            "color: #6B7280; font-size: 12.5px; font-weight: 500; padding: 0px 14px; min-height: 24px; max-height: 24px; }"
+            "QPushButton[agSeg='true']:hover { color: #111827; }"
+            "QPushButton[agSeg='true']:checked { background: #FFFFFF; border: 1px solid #E2E5EA; color: #111827; font-weight: 600; }"
+        )
+        self._lay = QHBoxLayout(self)
+        self._lay.setContentsMargins(3, 3, 3, 3)
+        self._lay.setSpacing(2)
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        self._items = []  # list[(btn, data)]
+        self._cur_idx = -1
+
+    def addItem(self, label, user_data=None):
+        idx = len(self._items)
+        btn = QPushButton(str(label))
+        btn.setProperty("agSeg", "true")
+        btn.setCheckable(True)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.clicked.connect(lambda _checked=False, i=idx: self._on_btn_clicked(i))
+        self._group.addButton(btn, idx)
+        self._lay.addWidget(btn)
+        self._items.append((btn, user_data))
+        if idx == 0:
+            self.setCurrentIndex(0)
+
+    def addItems(self, labels):
+        for lb in labels:
+            self.addItem(lb, lb)
+
+    def _on_btn_clicked(self, idx):
+        if idx != self._cur_idx:
+            self._cur_idx = idx
+            self.currentIndexChanged.emit(idx)
+
+    def currentIndex(self):
+        return self._cur_idx
+
+    def setCurrentIndex(self, idx):
+        if 0 <= idx < len(self._items):
+            self._cur_idx = idx
+            self._items[idx][0].setChecked(True)
+
+    def currentData(self):
+        if 0 <= self._cur_idx < len(self._items):
+            return self._items[self._cur_idx][1]
+        return None
+
+    def findData(self, value):
+        for idx, (_btn, data) in enumerate(self._items):
+            if data == value:
+                return idx
+        return -1
+
+
+class CodexCard(QFrame):
+    """Antigravity 风格圆角合并设置卡片：单卡内多行用极细 #F1F2F4 分隔线优雅隔开，支持实时搜索显隐"""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("agSettingsGroupCard")
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
-        self._layout.setSpacing(4)
-        self._row_count = 0
+        self._layout.setSpacing(0)
+        self._rows = []  # list[(row_widget, divider_or_None, search_text)]
 
     def add_row(self, title, description="", control=None):
+        divider = None
+        if self._rows:
+            divider = QFrame()
+            divider.setObjectName("agRowDivider")
+            divider.setFixedHeight(1)
+            self._layout.addWidget(divider)
+
         row = QFrame()
-        row.setObjectName("fluentSettingsCard")
-        row.setMinimumHeight(54)
+        row.setObjectName("agSettingsRow")
+        row.setMinimumHeight(52)
         row_lay = QHBoxLayout(row)
-        row_lay.setContentsMargins(16, 10, 16, 10)
+        row_lay.setContentsMargins(18, 12, 18, 12)
         row_lay.setSpacing(16)
 
         text_col = QVBoxLayout()
@@ -2230,13 +2428,13 @@ class CodexCard(QFrame):
         text_col.setSpacing(2)
 
         lbl_title = QLabel(title)
-        lbl_title.setStyleSheet("QLabel { font-size: 13.5px; font-weight: 400; color: #1B1B1B; background: transparent; }")
+        lbl_title.setStyleSheet("QLabel { font-size: 13.5px; font-weight: 500; color: #111827; background: transparent; }")
         text_col.addWidget(lbl_title)
 
         if description:
             lbl_desc = QLabel(description)
             lbl_desc.setWordWrap(True)
-            lbl_desc.setStyleSheet("QLabel { font-size: 12px; color: #5C5C5C; background: transparent; }")
+            lbl_desc.setStyleSheet("QLabel { font-size: 12px; color: #6B7280; background: transparent; }")
             text_col.addWidget(lbl_desc)
 
         row_lay.addLayout(text_col, 1)
@@ -2245,22 +2443,29 @@ class CodexCard(QFrame):
             row_lay.addWidget(control, 0, Qt.AlignVCenter | Qt.AlignRight)
 
         self._layout.addWidget(row)
-        self._row_count += 1
+        search_txt = f"{title} {description}".lower()
+        self._rows.append((row, divider, search_txt))
         return row
+
+    def apply_search_filter(self, query: str) -> int:
+        q = (query or "").strip().lower()
+        visible_count = 0
+        first_visible_seen = False
+        for row, divider, txt in self._rows:
+            matched = (not q) or (q in txt)
+            row.setVisible(matched)
+            if divider is not None:
+                divider.setVisible(matched and first_visible_seen)
+            if matched:
+                visible_count += 1
+                first_visible_seen = True
+        self.setVisible(visible_count > 0)
+        return visible_count
 
 
 class _FluentNavButton(QPushButton):
-    """WinUI 3 NavigationViewItem 按钮：选中时在左侧绘制 3×16px Fluent Blue 圆角指示条"""
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        if self.isChecked():
-            p = QPainter(self)
-            p.setRenderHint(QPainter.Antialiasing, True)
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#005FB8"))
-            h = 16.0
-            y = (self.height() - h) / 2.0
-            p.drawRoundedRect(QRectF(1.0, y, 3.0, h), 1.5, 1.5)
+    """Antigravity 侧栏导航按钮（柔和浅灰胶囊选中态，无生硬竖条）"""
+    pass
 
 
 class PinToast(QWidget):
@@ -2363,8 +2568,8 @@ class PinnedWindowBadge(QWidget):
             event.accept()
             return
         elif event.button() == Qt.RightButton:
-            menu = QMenu(self)
-            act_unpin = menu.addAction("📌 取消窗口置顶")
+            menu = RoundedMenu(self)
+            act_unpin = menu.addAction(create_menu_icon("pin"), "取消窗口置顶")
             chosen = menu.exec_(event.globalPos())
             if chosen == act_unpin:
                 self.unpin_requested.emit(self.target_hwnd)
@@ -7725,30 +7930,7 @@ class OcrWorker(_ManagedQThread):
 # ==========================================
 # 共用划词右键菜单辅助
 # ==========================================
-CODEX_MENU_QSS = """
-    QMenu {
-        background-color: #FFFFFF;
-        border: 1px solid #E4E4E7;
-        border-radius: 10px;
-        padding: 5px;
-        font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
-        font-size: 12.5px;
-        color: #18181B;
-    }
-    QMenu::item {
-        padding: 6px 14px;
-        border-radius: 6px;
-    }
-    QMenu::item:selected {
-        background-color: #F4F4F5;
-        color: #09090B;
-    }
-    QMenu::separator {
-        height: 1px;
-        background: #ECECEF;
-        margin: 4px 8px;
-    }
-"""
+CODEX_MENU_QSS = MODERN_MENU_QSS
 
 
 def exec_text_selection_menu(parent, global_pos, text, on_copy, on_copy_table, on_translate,
@@ -7756,20 +7938,22 @@ def exec_text_selection_menu(parent, global_pos, text, on_copy, on_copy_table, o
     """在截图选区与贴图窗口间共用的划词快捷右键菜单。"""
     if not text:
         return None
-    menu = QMenu(parent)
-    menu.setStyleSheet(CODEX_MENU_QSS)
-    act_copy = menu.addAction("📋 复制选中文字 (Ctrl+C)")
-    act_copy_exit = menu.addAction("✅ 复制并退出") if on_copy_exit else None
-    act_save_drawer = menu.addAction("📝 存入文本抽屉")
-    act_gen_qr = menu.addAction("🔲 生成二维码")
-    act_table = menu.addAction("📊 复制为表格 (Excel)")
-    act_translate = menu.addAction("🌐 翻译选中文字")
+    menu = RoundedMenu(parent)
+    act_copy = menu.addAction(create_menu_icon("copy_text"), "复制文字")
+    act_copy_exit = menu.addAction(create_menu_icon("check"), "复制并退出") if on_copy_exit else None
+    act_save_drawer = menu.addAction(create_menu_icon("text_drawer"), "存入文本抽屉")
+    act_gen_qr = menu.addAction(create_menu_icon("qr_scan"), "生成二维码")
+    act_table = menu.addAction(create_menu_icon("table"), "复制为表格")
+    act_translate = menu.addAction(create_menu_icon("translate"), "翻译")
     url_match = re.search(r'https?://[^\s<>"\')\]}]+', text)
-    act_open_url = menu.addAction("🔗 打开链接") if url_match else None
+    act_open_url = menu.addAction(create_menu_icon("link"), "打开链接") if url_match else None
     menu.addSeparator()
-    act_all = menu.addAction("🔘 全选文字 (Ctrl+A)")
-    act_clear = menu.addAction("✖ 取消选中 (Esc)")
-    act_exit = menu.addAction(extra_exit_action[0]) if extra_exit_action else None
+    act_all = menu.addAction(create_menu_icon("select_all"), "全选")
+    act_clear = menu.addAction(create_menu_icon("close"), "取消选中")
+    act_exit = None
+    if extra_exit_action:
+        ex_icon = create_menu_icon(extra_exit_action[2]) if len(extra_exit_action) >= 3 else create_menu_icon("close")
+        act_exit = menu.addAction(ex_icon, extra_exit_action[0])
 
     chosen = menu.exec_(global_pos)
     if chosen == act_copy:
@@ -10981,13 +11165,18 @@ class VectorIconFactory:
             p.drawPath(chisel)
             p.restore()
         elif name == 'mosaic_blur':
-            outer = QRectF(4.2, 4.2, 18.6, 18.6)
+            # 轻量化 3×3 半透明棋盘格马赛克，减轻大面积纯黑块的视觉重量
+            outer = QRectF(4.4, 4.4, 18.2, 18.2)
             p.save()
             clip_p = QPainterPath()
             clip_p.addRoundedRect(outer, 3.0, 3.0)
             p.setClipPath(clip_p)
-            p.fillRect(QRectF(4.2, 4.2, 9.3, 9.3), color)
-            p.fillRect(QRectF(13.5, 13.5, 9.3, 9.3), color)
+            cell = 18.2 / 3.0
+            soft_fill = QColor(color.red(), color.green(), color.blue(), int(round(color.alpha() * 0.42)))
+            for r_i in range(3):
+                for c_i in range(3):
+                    if (r_i + c_i) % 2 == 0:
+                        p.fillRect(QRectF(4.4 + c_i * cell, 4.4 + r_i * cell, cell, cell), soft_fill)
             p.restore()
             p.drawRoundedRect(outer, 3.0, 3.0)
         elif name == 'text':
@@ -11045,30 +11234,40 @@ class VectorIconFactory:
             p.restore()
         elif name == 'save':
             body = QPainterPath()
-            body.moveTo(6.0, 4.5)
-            body.lineTo(18.5, 4.5)
-            body.lineTo(22.5, 8.5)
-            body.lineTo(22.5, 20.5)
-            body.quadTo(22.5, 22.5, 20.5, 22.5)
-            body.lineTo(6.5, 22.5)
-            body.quadTo(4.5, 22.5, 4.5, 20.5)
-            body.lineTo(4.5, 6.5)
-            body.quadTo(4.5, 4.5, 6.5, 4.5)
+            body.moveTo(6.4, 4.8)
+            body.lineTo(17.8, 4.8)
+            body.lineTo(22.2, 9.2)
+            body.lineTo(22.2, 20.2)
+            body.quadTo(22.2, 22.2, 20.2, 22.2)
+            body.lineTo(6.8, 22.2)
+            body.quadTo(4.8, 22.2, 4.8, 20.2)
+            body.lineTo(4.8, 6.8)
+            body.quadTo(4.8, 4.8, 6.8, 4.8)
             p.drawPath(body)
-            p.drawRoundedRect(QRectF(8.2, 4.5, 7.6, 5.8), 1.0, 1.0)
-            p.drawRoundedRect(QRectF(7.5, 14.5, 12.0, 8.0), 1.6, 1.6)
+            p.save()
+            thin = QPen(p.pen())
+            thin.setWidthF(max(1.3, thin.widthF() * 0.88))
+            p.setPen(thin)
+            p.drawRoundedRect(QRectF(8.6, 4.8, 7.2, 5.2), 1.0, 1.0)
+            p.drawRoundedRect(QRectF(8.0, 14.8, 11.0, 7.4), 1.4, 1.4)
+            p.restore()
         elif name == 'copy':
+            p.save()
+            thin = QPen(p.pen())
+            thin.setWidthF(max(1.35, thin.widthF() * 0.92))
+            p.setPen(thin)
             back = QPainterPath()
-            back.moveTo(9.0, 9.0)
-            back.lineTo(9.0, 6.8)
-            back.quadTo(9.0, 4.5, 11.3, 4.5)
-            back.lineTo(20.2, 4.5)
-            back.quadTo(22.5, 4.5, 22.5, 6.8)
-            back.lineTo(22.5, 15.7)
-            back.quadTo(22.5, 18.0, 20.2, 18.0)
-            back.lineTo(18.0, 18.0)
+            back.moveTo(9.4, 9.4)
+            back.lineTo(9.4, 7.0)
+            back.quadTo(9.4, 4.8, 11.6, 4.8)
+            back.lineTo(20.0, 4.8)
+            back.quadTo(22.2, 4.8, 22.2, 7.0)
+            back.lineTo(22.2, 15.4)
+            back.quadTo(22.2, 17.6, 20.0, 17.6)
+            back.lineTo(17.6, 17.6)
             p.drawPath(back)
-            p.drawRoundedRect(QRectF(4.5, 9.0, 13.5, 13.5), 2.8, 2.8)
+            p.drawRoundedRect(QRectF(4.8, 9.4, 12.8, 12.8), 2.6, 2.6)
+            p.restore()
         elif name == 'crop':
             p.drawLine(QPointF(5.0, 8.8), QPointF(18.2, 8.8))
             p.drawLine(QPointF(18.2, 8.8), QPointF(18.2, 22.0))
@@ -11248,7 +11447,7 @@ class VectorIconFactory:
                     p.drawPath(tri)
 
     @staticmethod
-    def create_pixmap(name, color=QColor("#1D1D1F"), size=44, stroke=2.15):
+    def create_pixmap(name, color=QColor("#1F2937"), size=44, stroke=1.75):
         pm = QPixmap(size, size)
         pm.fill(Qt.transparent)
         p = QPainter(pm)
@@ -11268,9 +11467,11 @@ class VectorIconFactory:
     @staticmethod
     def get_icon(name):
         icon = QIcon()
-        icon.addPixmap(VectorIconFactory.create_pixmap(name, QColor("#1D1D1F")), QIcon.Normal, QIcon.Off)
-        icon.addPixmap(VectorIconFactory.create_pixmap(name, QColor("#78787D")), QIcon.Disabled, QIcon.Off)
-        icon.addPixmap(VectorIconFactory.create_pixmap(name, QColor("#9E6B1E")), QIcon.Normal, QIcon.On)
+        icon.addPixmap(VectorIconFactory.create_pixmap(name, QColor("#1F2937")), QIcon.Normal, QIcon.Off)
+        icon.addPixmap(VectorIconFactory.create_pixmap(name, QColor("#111827")), QIcon.Active, QIcon.Off)
+        icon.addPixmap(VectorIconFactory.create_pixmap(name, QColor(31, 41, 55, 82)), QIcon.Disabled, QIcon.Off)
+        icon.addPixmap(VectorIconFactory.create_pixmap(name, QColor("#4185F1")), QIcon.Normal, QIcon.On)
+        icon.addPixmap(VectorIconFactory.create_pixmap(name, QColor("#4185F1")), QIcon.Active, QIcon.On)
         return icon
 
 
@@ -11283,34 +11484,35 @@ class SegmentedButton(QPushButton):
         self.setCursor(Qt.PointingHandCursor)
         self.setStyleSheet("""
             QPushButton {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255, 255, 255, 0.78), stop:1 rgba(248, 245, 239, 0.62));
-                color: #1D1D1F;
-                border: 1px solid rgba(142, 142, 147, 0.45);
-                border-radius: 5px;
-                padding: 1px 6px;
-                font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI Emoji", sans-serif;
+                background: rgba(255, 255, 255, 0.72);
+                color: #1F2937;
+                border: 1px solid rgba(0, 0, 0, 0.10);
+                border-radius: 6px;
+                padding: 1px 7px;
+                font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
                 font-size: 11px;
+                font-weight: 500;
             }
             QPushButton:hover {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255, 255, 255, 0.96), stop:1 rgba(250, 244, 232, 0.88));
-                border: 1.2px solid rgba(182, 134, 58, 0.82);
-                color: #7A5110;
+                background: rgba(0, 0, 0, 0.06);
+                border: 1px solid rgba(0, 0, 0, 0.12);
+                color: #111827;
             }
             QPushButton:pressed {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(245, 233, 206, 0.95), stop:1 rgba(235, 217, 178, 0.92));
-                border: 1.5px solid #B6863A;
-                color: #6B450C;
+                background: rgba(65, 133, 241, 0.14);
+                border: 1px solid rgba(65, 133, 241, 0.45);
+                color: #4185F1;
             }
             QPushButton:checked {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(250, 241, 222, 0.95), stop:1 rgba(240, 224, 190, 0.88));
-                color: #7A5110;
-                border: 1.5px solid #B6863A;
+                background: rgba(65, 133, 241, 0.13);
+                color: #4185F1;
+                border: 1px solid rgba(65, 133, 241, 0.42);
                 font-weight: 600;
             }
             QPushButton:disabled {
-                background: rgba(244, 244, 245, 0.55);
-                color: #9CA3AF;
-                border: 1px solid rgba(203, 213, 225, 0.55);
+                background: rgba(255, 255, 255, 0.45);
+                color: rgba(31, 41, 55, 0.32);
+                border: 1px solid rgba(0, 0, 0, 0.06);
             }
         """)
 
@@ -11627,20 +11829,24 @@ class SnipasteToolbar(FrostedBarWidget):
             QPushButton {
                 background: transparent;
                 border: none;
-                border-radius: 6px;
+                border-radius: 7px;
                 padding: 0px;
             }
             QPushButton:hover {
-                background: rgba(255, 255, 255, 0.78);
-                border: 1px solid rgba(182, 134, 58, 0.55);
+                background: rgba(0, 0, 0, 0.06);
+                border: none;
             }
             QPushButton:pressed {
-                background: rgba(248, 238, 214, 0.90);
-                border: 1px solid rgba(182, 134, 58, 0.85);
+                background: rgba(0, 0, 0, 0.10);
+                border: none;
             }
             QPushButton:checked {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(250, 241, 222, 0.95), stop:1 rgba(240, 224, 190, 0.90));
-                border: 1.5px solid #B6863A;
+                background: rgba(65, 133, 241, 0.13);
+                border: none;
+            }
+            QPushButton:checked:hover {
+                background: rgba(65, 133, 241, 0.18);
+                border: none;
             }
             QPushButton:disabled {
                 background: transparent;
@@ -11648,7 +11854,7 @@ class SnipasteToolbar(FrostedBarWidget):
         """)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(self.SHADOW_PAD + 6, self.SHADOW_PAD + 3, self.SHADOW_PAD + 6, self.SHADOW_PAD + 3)
+        layout.setContentsMargins(self.SHADOW_PAD + 8, self.SHADOW_PAD + 4, self.SHADOW_PAD + 8, self.SHADOW_PAD + 4)
         layout.setSpacing(2)
 
         self.tool_buttons = {}
@@ -11802,10 +12008,17 @@ class SnipasteToolbar(FrostedBarWidget):
         return btn
 
     def _create_divider(self):
+        wrap = QWidget()
+        wrap.setFixedSize(9, 32)
+        wrap.setStyleSheet("background: transparent;")
+        wl = QHBoxLayout(wrap)
+        wl.setContentsMargins(4, 0, 4, 0)
+        wl.setSpacing(0)
         sep = QFrame()
-        sep.setFixedSize(1, 20)
-        sep.setStyleSheet("background: rgba(148, 163, 184, 0.35); border: none; margin: 0 1px;")
-        return sep
+        sep.setFixedSize(1, 18)  # 32px 按钮高度的 56%，垂直居中
+        sep.setStyleSheet("background: rgba(0, 0, 0, 0.14); border: none;")
+        wl.addWidget(sep, 0, Qt.AlignCenter)
+        return wrap
 
     def set_active_tool(self, tool_name):
         for name, btn in self.tool_buttons.items():
@@ -11828,40 +12041,37 @@ class TextSelectionActionBar(FrostedBarWidget):
                 background: transparent;
             }
             QLabel#selCountBadge {
-                color: #7A5110;
-                background: rgba(251, 247, 238, 0.92);
-                border: 1px solid rgba(229, 210, 174, 0.95);
+                color: #4185F1;
+                background: rgba(65, 133, 241, 0.12);
+                border: none;
                 border-radius: 6px;
-                padding: 2px 7px;
+                padding: 2px 8px;
                 font-size: 11.5px;
                 font-weight: 600;
             }
             QPushButton {
                 background: transparent;
-                border: 1px solid transparent;
-                border-radius: 6px;
+                border: none;
+                border-radius: 7px;
                 padding: 4px 9px;
-                color: #18181B;
+                color: #1F2937;
                 font-size: 12px;
                 font-weight: 500;
             }
             QPushButton:hover {
-                background: rgba(255, 255, 255, 0.85);
-                border: 1px solid rgba(182, 134, 58, 0.55);
+                background: rgba(0, 0, 0, 0.06);
+                color: #111827;
             }
             QPushButton:pressed {
-                background: rgba(248, 238, 214, 0.95);
-                border: 1px solid rgba(182, 134, 58, 0.85);
+                background: rgba(0, 0, 0, 0.10);
             }
             QPushButton#primaryCopyBtn {
-                background: rgba(182, 134, 58, 0.14);
-                border: 1px solid rgba(182, 134, 58, 0.55);
-                color: #7A5110;
+                background: rgba(65, 133, 241, 0.13);
+                color: #4185F1;
                 font-weight: 600;
             }
             QPushButton#primaryCopyBtn:hover {
-                background: rgba(182, 134, 58, 0.24);
-                border: 1px solid rgba(182, 134, 58, 0.85);
+                background: rgba(65, 133, 241, 0.20);
             }
         """)
         layout = QHBoxLayout(self)
@@ -14135,42 +14345,44 @@ class PinnedWindow(QWidget):
                 on_translate=self._translate_selected_text,
                 on_select_all=self._select_all_text,
                 on_clear=self._clear_text_selection,
-                extra_exit_action=("🔓 退出划词取字 (T)", lambda: self.toggle_text_select_mode(False))
+                extra_exit_action=("退出划词取字", lambda: self.toggle_text_select_mode(False), "text_select")
                 if self._text_select_mode else None,
             )
             return
-        menu = QMenu(self)
-        menu.setStyleSheet(CODEX_MENU_QSS)
-        drawer_action = menu.addAction("🗄️ 存入抽屉 (Drawer)")
-        text_mode_action = menu.addAction("✅ 退出划词取字 (T)" if self._text_select_mode else "✏️ 贴图内划词取字 (T · Shift+拖选)")
-        silent_ocr_action = menu.addAction("⚡ 静默识别文字并复制")
-        ocr_action = menu.addAction("🔤 OCR 识别与翻译 (F2)")
-        qr_action = menu.addAction("🔲 识别二维码 / 条码")
-        share_qr_action = menu.addAction("📲 扫码传图 (二维码)")
-        edit_action = menu.addAction("🛠 编辑标注")
+        menu = RoundedMenu(self)
+        drawer_action = menu.addAction(create_menu_icon("drawer"), "存入抽屉")
+        text_mode_action = menu.addAction(
+            create_menu_icon("text_select_on" if self._text_select_mode else "text_select"),
+            "退出划词取字" if self._text_select_mode else "划词取字",
+        )
+        silent_ocr_action = menu.addAction(create_menu_icon("copy_text"), "复制文字")
+        ocr_action = menu.addAction(create_menu_icon("ocr"), "文字识别")
+        qr_action = menu.addAction(create_menu_icon("qr_scan"), "识别二维码")
+        share_qr_action = menu.addAction(create_menu_icon("share_phone"), "扫码传图")
+        edit_action = menu.addAction(create_menu_icon("edit"), "编辑标注")
         menu.addSeparator()
-        copy_img_action = menu.addAction("📋 复制图片 (Ctrl+C)")
-        copy_file_action = menu.addAction("📄 复制为 PNG 文件 (Ctrl+Shift+C)")
-        save_action = menu.addAction("💾 另存为... (Ctrl+S)")
-        reset_action = menu.addAction("⚖️ 1:1 原始大小与重置透明度 (1)")
-        collapse_label = "📌 展开贴图 (M)" if getattr(self, '_is_collapsed', False) else "📌 折叠为紧凑标签 (M)"
-        collapse_action = menu.addAction(collapse_label)
+        copy_file_action = menu.addAction(create_menu_icon("copy_file"), "复制为 PNG 文件")
+        save_action = menu.addAction(create_menu_icon("save"), "另存为...")
+        reset_action = menu.addAction(create_menu_icon("reset"), "复位")
+        is_collapsed = bool(getattr(self, '_is_collapsed', False))
+        collapse_action = menu.addAction(
+            create_menu_icon("expand" if is_collapsed else "collapse"),
+            "展开" if is_collapsed else "折叠",
+        )
         border_action = None
         if self.main_app_ref and hasattr(self.main_app_ref, "toggle_pin_border"):
             border_on = bool(getattr(self.main_app_ref, "pin_border_enabled", False))
-            hk_border = load_settings().get("hotkey_pin_border", "")
-            hk_hint = f" ({hk_border})" if hk_border else ""
             border_action = menu.addAction(
-                f"✅ 关闭贴图边框{hk_hint}" if border_on else f"🖼️ 开启贴图边框{hk_hint}"
+                create_menu_icon("border_on" if border_on else "border"),
+                "边框",
             )
-        click_through_action = menu.addAction("👻 鼠标穿透 (Ctrl+Shift+T · Ctrl+Alt+T 恢复)")
+        click_through_action = menu.addAction(create_menu_icon("click_through"), "鼠标穿透")
         menu.addSeparator()
         drawer_all_action = close_all_action = None
         if self.main_app_ref and hasattr(self.main_app_ref, "pin_all_to_drawer"):
-            drawer_all_action = menu.addAction("🗂️ 全部贴图存入抽屉")
+            drawer_all_action = menu.addAction(create_menu_icon("drawer_all"), "全部存入抽屉")
         if self.main_app_ref and hasattr(self.main_app_ref, "close_all_pins"):
-            close_all_action = menu.addAction("🧹 关闭全部贴图")
-        close_action = menu.addAction("❌ 关闭当前贴图 (Esc)")
+            close_all_action = menu.addAction(create_menu_icon("close_all"), "关闭全部贴图")
 
         action = menu.exec_(self.mapToGlobal(event.pos()))
         if action is None:
@@ -14204,9 +14416,6 @@ class PinnedWindow(QWidget):
             # 如果用户只是按 ESC 或 Close 关闭编辑器，原贴图保留不动
             if any(p not in pinned_before for p in self.main_app_ref.pinned_windows):
                 self.close()
-        elif action == copy_img_action:
-            QApplication.clipboard().setPixmap(self.pixmap)
-            self._show_hud("已复制图片")
         elif action == copy_file_action:
             self.copy_as_file()
         elif action == save_action:
@@ -14223,8 +14432,6 @@ class PinnedWindow(QWidget):
             self.main_app_ref.pin_all_to_drawer()
         elif close_all_action is not None and action == close_all_action:
             self.main_app_ref.close_all_pins()
-        elif action == close_action:
-            self.close()
 
     def trigger_ocr(self):
         try:
@@ -15689,63 +15896,60 @@ class EditorToolOptionsBar(_ToolOptionsPanelsMixin, QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setStyleSheet("""
             QWidget#editorSubBar {
-                background-color: #FBFBFB;
-                border: 1px solid #E5E5E5;
-                border-radius: 8px;
+                background-color: #F8F9FA;
+                border: 1px solid #E5E7EB;
+                border-radius: 10px;
             }
             QWidget#editorSubBar QLabel {
-                color: #5C5C5C;
+                color: #4B5563;
                 font-size: 12px;
                 background: transparent;
             }
             QWidget#editorSubBar QLabel#subHintLabel {
-                color: #707070;
+                color: #6B7280;
                 font-size: 11.5px;
                 background: transparent;
             }
             QWidget#editorSubBar QPushButton#subSegBtn {
                 background-color: #FFFFFF;
-                color: #1B1B1B;
-                border: 1px solid #E5E5E5;
-                border-bottom: 1px solid #C5C5C5;
-                border-radius: 4px;
-                padding: 2px 9px;
+                color: #374151;
+                border: 1px solid #E5E7EB;
+                border-radius: 7px;
+                padding: 2px 10px;
                 font-size: 12px;
-                font-weight: 400;
+                font-weight: 500;
                 min-height: 22px;
             }
             QWidget#editorSubBar QPushButton#subSegBtn:hover {
-                background-color: #F6F6F6;
+                background-color: #F3F4F6;
+                color: #111827;
             }
             QWidget#editorSubBar QPushButton#subSegBtn:checked {
-                background-color: #005FB8;
+                background-color: #4185F1;
                 color: #FFFFFF;
-                border: 1px solid #005FB8;
-                border-bottom: 1px solid #003E73;
+                border: 1px solid #4185F1;
                 font-weight: 600;
             }
             QWidget#editorSubBar QPushButton#subSegBtn:checked:hover {
-                background-color: #196FBF;
-                border-color: #196FBF;
+                background-color: #3375E2;
+                border-color: #3375E2;
             }
             QWidget#editorSubBar QPushButton#subSegBtn:disabled {
-                background-color: #F9F9F9;
-                color: #A0A0A0;
-                border-color: #EAEAEA;
+                background-color: #F9FAFB;
+                color: #9CA3AF;
+                border-color: #E5E7EB;
             }
             QWidget#editorSubBar QSpinBox {
                 background-color: #FFFFFF;
-                color: #1B1B1B;
-                border: 1px solid #E5E5E5;
-                border-bottom: 1px solid #C5C5C5;
-                border-radius: 4px;
-                padding: 1px 4px 1px 6px;
+                color: #111827;
+                border: 1px solid #E5E7EB;
+                border-radius: 7px;
+                padding: 1px 4px 1px 8px;
                 font-size: 12px;
                 min-height: 22px;
             }
             QWidget#editorSubBar QSpinBox:focus {
-                border: 1px solid #E5E5E5;
-                border-bottom: 2px solid #005FB8;
+                border: 1.5px solid #4185F1;
             }
             QWidget#editorSubBar QSpinBox::up-button,
             QWidget#editorSubBar QSpinBox::down-button {
@@ -15756,22 +15960,21 @@ class EditorToolOptionsBar(_ToolOptionsPanelsMixin, QWidget):
             }
             QWidget#editorSubBar QSpinBox::up-button:hover,
             QWidget#editorSubBar QSpinBox::down-button:hover {
-                background: #F3F3F3;
+                background: #F3F4F6;
                 border-radius: 3px;
             }
             QWidget#editorSubBar QComboBox {
                 background-color: #FFFFFF;
-                color: #1B1B1B;
-                border: 1px solid #E5E5E5;
-                border-bottom: 1px solid #C5C5C5;
-                border-radius: 4px;
+                color: #111827;
+                border: 1px solid #E5E7EB;
+                border-radius: 7px;
                 padding: 1px 24px 1px 8px;
                 font-size: 12px;
                 min-height: 24px;
                 height: 26px;
             }
             QWidget#editorSubBar QComboBox:focus {
-                border-bottom: 2px solid #005FB8;
+                border: 1.5px solid #4185F1;
             }
             QWidget#editorSubBar QPushButton#editorToolBtn {
                 padding: 3px 9px;
@@ -16046,8 +16249,93 @@ class EditorToolOptionsBar(_ToolOptionsPanelsMixin, QWidget):
         self.btn_ocr_full.setText("识别中…" if ocr_busy else "识别当前整图")
 
 
+def _paint_ag_frameless_shell(widget, shadow_pad=12, radius=14.0):
+    """共享 Antigravity 无边框全圆角外阴影外壳绘制（设置页 / 图片编辑页 / 录屏编辑页共用）。"""
+    p = QPainter(widget)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    pad = float(shadow_pad)
+    r = QRectF(widget.rect()).adjusted(pad, pad, -pad, -pad)
+    if r.width() > 8 and r.height() > 8:
+        for offset, alpha in ((7.0, 6), (4.5, 10), (2.4, 15), (1.0, 20)):
+            sr = r.adjusted(-offset * 0.55, -offset * 0.2 + 1.8, offset * 0.55, offset * 0.85 + 1.8)
+            sp = QPainterPath()
+            sp.addRoundedRect(sr, radius + offset * 0.35, radius + offset * 0.35)
+            p.fillPath(sp, QBrush(QColor(15, 23, 42, alpha)))
+        body = QPainterPath()
+        body.addRoundedRect(r, radius, radius)
+        p.fillPath(body, QBrush(QColor("#FFFFFF")))
+        p.setPen(QPen(QColor("#E2E5EA"), 1.0))
+        p.drawPath(body)
+    p.end()
+
+
+def _load_capture_brand_pixmap(logical_size=24):
+    """加载原版黑色 Capture 图标（2x HiDPI 抗锯齿）。"""
+    px = max(16, int(logical_size * 2))
+    for _ico_name in ("app_icon.png", "app_icon.ico"):
+        _ico_path = get_resource_path(_ico_name)
+        if os.path.exists(_ico_path):
+            _loaded = QPixmap(_ico_path)
+            if not _loaded.isNull():
+                pm = _loaded.scaled(px, px, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                pm.setDevicePixelRatio(2.0)
+                return pm
+    pm = QPixmap(px, px)
+    pm.fill(Qt.transparent)
+    _bp = QPainter(pm)
+    _bp.setRenderHint(QPainter.Antialiasing, True)
+    _bp.setBrush(QColor(28, 28, 30))
+    _bp.setPen(Qt.NoPen)
+    _bp.drawRoundedRect(QRectF(2, 2, px - 4, px - 4), px * 0.22, px * 0.22)
+    _bp.setBrush(QColor(219, 166, 74))
+    _bp.drawEllipse(QRectF(px * 0.37, px * 0.37, px * 0.26, px * 0.26))
+    _bp.end()
+    pm.setDevicePixelRatio(2.0)
+    return pm
+
+
+class _AgSoftFooterBar(QWidget):
+    """底栏顶部 14px 极浅向上柔和渐变阴影 + 圆角纯白底栏（消除内容硬切感）。"""
+    def __init__(self, round_left=True, round_right=True, parent=None):
+        super().__init__(parent)
+        self._round_left = round_left
+        self._round_right = round_right
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        fade_h = 14.0
+        grad = QLinearGradient(0.0, 0.0, 0.0, fade_h)
+        grad.setColorAt(0.0, QColor(15, 23, 42, 0))
+        grad.setColorAt(0.65, QColor(15, 23, 42, 7))
+        grad.setColorAt(1.0, QColor(15, 23, 42, 16))
+        p.fillRect(QRectF(0.0, 0.0, w, fade_h), grad)
+
+        rad = 13.0
+        body = QPainterPath()
+        body.moveTo(0.0, fade_h)
+        body.lineTo(w, fade_h)
+        if self._round_right:
+            body.lineTo(w, h - rad)
+            body.quadTo(w, h, w - rad, h)
+        else:
+            body.lineTo(w, h)
+        if self._round_left:
+            body.lineTo(rad, h)
+            body.quadTo(0.0, h, 0.0, h - rad)
+        else:
+            body.lineTo(0.0, h)
+        body.closeSubpath()
+        p.fillPath(body, QBrush(QColor("#FFFFFF")))
+        p.setPen(QPen(QColor("#F1F2F4"), 1.0))
+        p.drawLine(QPointF(0.0, fade_h + 0.5), QPointF(w, fade_h + 0.5))
+
+
 class ImageEditorDialog(QDialog):
     _active_editors = []
+    SHADOW_PAD = 12
+    CORNER_RADIUS = 14.0
 
     @classmethod
     def get_open_editors(cls):
@@ -16066,12 +16354,14 @@ class ImageEditorDialog(QDialog):
 
     def __init__(self, image_data, main_app_ref=None):
         super().__init__()
-        self.setWindowTitle("图片编辑与预览")
-        self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
+        self.setWindowTitle("图片编辑 - Capture")
+        self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.main_app_ref = main_app_ref
         self._temp_hidden_for_capture = False
         self._editor_closed = False
+        self._drag_offset = None
         if self not in ImageEditorDialog._active_editors:
             ImageEditorDialog._active_editors.append(self)
         
@@ -16083,10 +16373,10 @@ class ImageEditorDialog(QDialog):
             self.base_pixmap = QPixmap.fromImage(QImage(rgb_image.data, w, h, ch * w, QImage.Format_RGB888))
 
         self.resize(
-            max(1000, min(1280, self.base_pixmap.width() + 72)),
-            max(580, min(880, self.base_pixmap.height() + 160)),
+            max(1020, min(1300, self.base_pixmap.width() + 96)) + self.SHADOW_PAD * 2,
+            max(600, min(880, self.base_pixmap.height() + 190)) + self.SHADOW_PAD * 2,
         )
-        self.setMinimumSize(960, 480)
+        self.setMinimumSize(980 + self.SHADOW_PAD * 2, 500 + self.SHADOW_PAD * 2)
         self.current_tool = None
         self.current_step_num = 1
         self.current_thickness = 3
@@ -16096,148 +16386,152 @@ class ImageEditorDialog(QDialog):
 
         self.setStyleSheet(CODEX_DIALOG_BASE_QSS + """
             QDialog {
-                background-color: #F3F3F3;
-                color: #1B1B1B;
+                background: transparent;
+                color: #111827;
+            }
+            QFrame#agEditorShell {
+                background: transparent;
+                border: none;
+                border-radius: 14px;
+            }
+            QWidget#editorHeader {
+                background-color: #FFFFFF;
+                border-bottom: 1px solid #F1F2F4;
+                border-top-left-radius: 13px;
+                border-top-right-radius: 13px;
+            }
+            QWidget#editorBody {
+                background-color: #FFFFFF;
             }
             QWidget#editorToolbar {
-                background-color: #FFFFFF;
-                border: 1px solid #E5E5E5;
-                border-radius: 8px;
+                background-color: #F8F9FA;
+                border: 1px solid #E5E7EB;
+                border-radius: 12px;
             }
             QWidget#editorCanvasFrame {
-                background-color: #EBEBEB;
-                border: 1px solid #E5E5E5;
-                border-radius: 8px;
+                background-color: #F3F4F6;
+                border: 1px solid #E5E7EB;
+                border-radius: 12px;
             }
             QWidget#editorStatusBar {
-                background-color: #F3F3F3;
-                border-top: 1px solid #E5E5E5;
+                background-color: #FFFFFF;
+                border-top: 1px solid #F1F2F4;
+                border-bottom-left-radius: 13px;
+                border-bottom-right-radius: 13px;
             }
-            QLabel#editorStatusHint {
-                color: #5C5C5C;
-                font-size: 11.5px;
+            QPushButton#agCloseBtn {
                 background: transparent;
+                border: none;
+                border-radius: 8px;
+            }
+            QPushButton#agCloseBtn:hover {
+                background: #F3F4F6;
+            }
+            QPushButton#agCloseBtn:pressed {
+                background: #E5E7EB;
             }
             QFrame#editorSep {
-                background-color: #E5E5E5;
+                background-color: #E5E7EB;
                 max-width: 1px;
                 min-width: 1px;
                 border: none;
-                margin: 2px 4px;
+                margin: 2px 5px;
             }
             QLabel#editorDimBadge {
-                background-color: #FFFFFF;
-                color: #1B1B1B;
-                border: 1px solid #E5E5E5;
-                border-radius: 4px;
-                padding: 2px 8px;
+                background-color: #F3F4F6;
+                color: #4B5563;
+                border: 1px solid #E5E7EB;
+                border-radius: 10px;
+                padding: 2px 10px;
                 font-family: """ + CODEX_MONO_FAMILY + """;
                 font-size: 11px;
                 font-weight: 600;
             }
             QPushButton#editorToolBtn {
                 background-color: transparent;
-                color: #1B1B1B;
+                color: #374151;
                 border: 1px solid transparent;
-                border-radius: 4px;
+                border-radius: 8px;
                 padding: 4px 8px;
                 font-size: 12px;
-                font-weight: 400;
+                font-weight: 500;
                 min-height: 22px;
             }
             QPushButton#editorToolBtn:hover {
-                background-color: #F3F3F3;
-                border-color: #E5E5E5;
-                color: #1B1B1B;
+                background-color: #ECEEF2;
+                color: #111827;
             }
             QPushButton#editorToolBtn:pressed {
-                background-color: #EAEAEA;
+                background-color: #E2E5EA;
             }
             QPushButton#editorToolBtn:checked {
-                background-color: #005FB8;
+                background-color: #4185F1;
                 color: #FFFFFF;
-                border-color: #005FB8;
+                border-color: #4185F1;
             }
             QPushButton#editorToolBtn:checked:hover {
-                background-color: #196FBF;
-                border-color: #196FBF;
+                background-color: #3375E2;
+                border-color: #3375E2;
             }
             QPushButton#editorToolBtn:disabled {
                 background-color: transparent;
-                color: #A0A0A0;
+                color: #9CA3AF;
                 border-color: transparent;
             }
             QPushButton#codexPrimaryBtn {
-                background-color: #005FB8;
+                background-color: #4185F1;
                 color: #FFFFFF;
-                border: 1px solid #005FB8;
-                border-bottom: 1px solid #003E73;
-                border-radius: 4px;
-                padding: 4px 12px;
-                font-size: 12px;
+                border: none;
+                border-radius: 8px;
+                padding: 4px 14px;
+                font-size: 12.5px;
                 font-weight: 600;
-                min-height: 22px;
+                min-height: 24px;
             }
             QPushButton#codexPrimaryBtn:hover {
-                background-color: #196FBF;
-                border-color: #196FBF;
+                background-color: #3375E2;
             }
             QPushButton#codexPrimaryBtn:pressed {
-                background-color: #004E96;
+                background-color: #2664CC;
             }
             QPushButton#codexSecondaryBtn {
                 background-color: #FFFFFF;
-                color: #1B1B1B;
-                border: 1px solid #E5E5E5;
-                border-bottom: 1px solid #C5C5C5;
-                border-radius: 4px;
-                padding: 4px 10px;
+                color: #374151;
+                border: 1px solid #E5E7EB;
+                border-radius: 8px;
+                padding: 4px 11px;
                 font-size: 12px;
-                font-weight: 400;
-                min-height: 22px;
+                font-weight: 500;
+                min-height: 24px;
             }
             QPushButton#codexSecondaryBtn:hover {
-                background-color: #F6F6F6;
+                background-color: #F3F4F6;
+                color: #111827;
             }
             QPushButton#codexSecondaryBtn:pressed {
-                background-color: #EFEFEF;
-            }
-            QPushButton#codexGhostBtn {
-                background-color: transparent;
-                color: #5C5C5C;
-                border: 1px solid transparent;
-                border-radius: 4px;
-                padding: 4px 10px;
-                font-size: 12px;
-                min-height: 22px;
-            }
-            QPushButton#codexGhostBtn:hover {
-                background-color: #F3F3F3;
-                color: #1B1B1B;
+                background-color: #E5E7EB;
             }
             QPushButton#codexDangerBtn {
                 background-color: #FFFFFF;
-                color: #C42B1C;
-                border: 1px solid #E5E5E5;
-                border-bottom: 1px solid #C5C5C5;
-                border-radius: 4px;
-                padding: 4px 10px;
+                color: #DC2626;
+                border: 1px solid #E5E7EB;
+                border-radius: 8px;
+                padding: 4px 11px;
                 font-size: 12px;
-                min-height: 22px;
+                min-height: 24px;
             }
             QPushButton#codexDangerBtn:hover {
-                background-color: #FDE7E9;
-                border-color: #F1BCB9;
+                background-color: #FEF2F2;
+                border-color: #FECACA;
             }
             QPushButton#editorColorBtn {
                 background-color: #FFFFFF;
-                border: 1px solid #E5E5E5;
-                border-bottom: 1px solid #C5C5C5;
-                border-radius: 4px;
+                border: 1px solid #E5E7EB;
+                border-radius: 8px;
                 padding: 0px;
             }
             QPushButton#editorColorBtn:hover {
-                background-color: #F6F6F6;
+                background-color: #F3F4F6;
             }
             QScrollArea#editorCanvasArea {
                 background-color: transparent;
@@ -16248,14 +16542,48 @@ class ImageEditorDialog(QDialog):
             }
         """)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        outer_lay = QVBoxLayout(self)
+        outer_lay.setContentsMargins(self.SHADOW_PAD, self.SHADOW_PAD, self.SHADOW_PAD, self.SHADOW_PAD)
+        outer_lay.setSpacing(0)
+
+        shell = QFrame()
+        shell.setObjectName("agEditorShell")
+        layout = QVBoxLayout(shell)
+        layout.setContentsMargins(1, 1, 1, 1)
         layout.setSpacing(0)
 
+        # 顶部 Antigravity 无边框标题栏（含原版黑色图标、分辨率徽标、右上角 × 关闭）
+        hdr = QWidget()
+        hdr.setObjectName("editorHeader")
+        hdr_lay = QHBoxLayout(hdr)
+        hdr_lay.setContentsMargins(18, 12, 14, 12)
+        hdr_lay.setSpacing(10)
+        b_ico = QLabel()
+        b_ico.setPixmap(_load_capture_brand_pixmap(22))
+        b_ico.setFixedSize(22, 22)
+        hdr_lay.addWidget(b_ico)
+        t_lbl = QLabel("图片编辑")
+        t_lbl.setStyleSheet("font-size: 15px; font-weight: 600; color: #111827; background: transparent;")
+        hdr_lay.addWidget(t_lbl)
+        self.dim_badge = QLabel(f"{self.base_pixmap.width()} × {self.base_pixmap.height()} px")
+        self.dim_badge.setObjectName("editorDimBadge")
+        hdr_lay.addWidget(self.dim_badge)
+        hdr_lay.addStretch()
+        self.btn_close = QPushButton()
+        self.btn_close.setObjectName("agCloseBtn")
+        self.btn_close.setFixedSize(30, 30)
+        self.btn_close.setCursor(Qt.PointingHandCursor)
+        self.btn_close.setIcon(create_menu_icon("close", "#6B7280", 15))
+        self.btn_close.setIconSize(QSize(15, 15))
+        self.btn_close.clicked.connect(self.close)
+        hdr_lay.addWidget(self.btn_close)
+        layout.addWidget(hdr)
+
         chrome_wrap = QWidget()
+        chrome_wrap.setObjectName("editorBody")
         chrome_lay = QVBoxLayout(chrome_wrap)
-        chrome_lay.setContentsMargins(10, 8, 10, 8)
-        chrome_lay.setSpacing(6)
+        chrome_lay.setContentsMargins(16, 12, 16, 12)
+        chrome_lay.setSpacing(10)
 
         self.setup_toolbar(chrome_lay)
 
@@ -16268,7 +16596,7 @@ class ImageEditorDialog(QDialog):
         canvas_frame = QWidget()
         canvas_frame.setObjectName("editorCanvasFrame")
         canvas_lay = QVBoxLayout(canvas_frame)
-        canvas_lay.setContentsMargins(8, 8, 8, 8)
+        canvas_lay.setContentsMargins(10, 10, 10, 10)
         canvas_lay.setSpacing(0)
 
         self.scroll_area = QScrollArea()
@@ -16299,27 +16627,55 @@ class ImageEditorDialog(QDialog):
         self.crop_toolbar.cancel_clicked.connect(self.cancel_crop)
         self.crop_toolbar.ratio_changed.connect(self.img_label.set_crop_ratio)
 
-        # 底部状态栏（快捷提示 + 实时分辨率）
+        # 底部柔和圆角收尾条（含右下角缩放手柄）
         status_bar = QWidget()
         status_bar.setObjectName("editorStatusBar")
+        status_bar.setFixedHeight(22)
         sb_lay = QHBoxLayout(status_bar)
-        sb_lay.setContentsMargins(14, 6, 14, 6)
-        sb_lay.setSpacing(10)
-        hint_lbl = QLabel("Ctrl+C 复制并关闭   ·   Ctrl+Z / Ctrl+Y 撤销重做   ·   F2 文字识别   ·   Esc 退出")
-        hint_lbl.setObjectName("editorStatusHint")
-        sb_lay.addWidget(hint_lbl)
+        sb_lay.setContentsMargins(14, 0, 4, 2)
         sb_lay.addStretch()
-        self.dim_badge = QLabel(f"{self.base_pixmap.width()} × {self.base_pixmap.height()} px")
-        self.dim_badge.setObjectName("editorDimBadge")
-        sb_lay.addWidget(self.dim_badge)
+        grip = QSizeGrip(status_bar)
+        grip.setFixedSize(14, 14)
+        sb_lay.addWidget(grip, 0, Qt.AlignRight | Qt.AlignBottom)
         layout.addWidget(status_bar)
+
+        outer_lay.addWidget(shell, 1)
 
         self._update_color_button()
         self._sync_undo_redo_buttons()
         self._setup_shortcuts()
-        self.setMinimumSize(max(980, self.toolbar.sizeHint().width() + 28), 480)
+        self.setMinimumSize(max(1000, self.toolbar.sizeHint().width() + 56) + self.SHADOW_PAD * 2, 500 + self.SHADOW_PAD * 2)
         if self.width() < self.minimumWidth():
             self.resize(self.minimumWidth(), self.height())
+
+    def paintEvent(self, event):
+        _paint_ag_frameless_shell(self, self.SHADOW_PAD, self.CORNER_RADIUS)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            child = self.childAt(event.pos())
+            if child is None or (
+                child is not self.img_label
+                and not isinstance(child, (QPushButton, QLineEdit, QComboBox, QSpinBox, QSlider, QAbstractButton, QSizeGrip))
+            ):
+                self._drag_offset = event.globalPos() - self.frameGeometry().topLeft()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and (event.buttons() & Qt.LeftButton):
+            self.move(event.globalPos() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._drag_offset is not None:
+            self._drag_offset = None
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def _setup_shortcuts(self):
         sc_undo = QShortcut(QKeySequence("Ctrl+Z"), self)
@@ -16502,7 +16858,6 @@ class ImageEditorDialog(QDialog):
         self.btn_share_qr = QPushButton("传图")
         self.btn_copy = QPushButton("复制")
         self.btn_save = QPushButton("保存")
-        self.btn_close = QPushButton("关闭")
 
         draw_Specs = [
             (self.btn_rect, "rect", "矩形标注", lambda: self.set_tool('RECTANGLE', self.btn_rect)),
@@ -16587,7 +16942,7 @@ class ImageEditorDialog(QDialog):
                 btn.setIcon(self._make_editor_icon(icon_name))
                 btn.setIconSize(QSize(14, 14))
             else:
-                btn.setIcon(_create_codex_icon("general", "#1B1B1B", 14))
+                btn.setIcon(create_menu_icon("settings", "#374151", 14))
                 btn.setIconSize(QSize(14, 14))
             btn.clicked.connect(slot)
             layout.addWidget(btn)
@@ -16598,10 +16953,9 @@ class ImageEditorDialog(QDialog):
 
         for btn, icon_name, obj_name, tip, slot in [
             (self.btn_pin, "pin", "codexSecondaryBtn", "固定到桌面贴图", self.pin_to_screen),
-            (self.btn_share_qr, None, "codexSecondaryBtn", "生成二维码扫码传图（局域网 / 个人服务器）", self.share_image_qr),
+            (self.btn_share_qr, "share_phone", "codexSecondaryBtn", "扫码传图", self.share_image_qr),
             (self.btn_save, "save", "codexSecondaryBtn", "保存图片到本地", self.save_image),
-            (self.btn_copy, "copy", "codexPrimaryBtn", "复制到剪贴板 (Ctrl+C)", self.copy_to_clipboard),
-            (self.btn_close, None, "codexGhostBtn", "关闭窗口 (Esc)", self.close),
+            (self.btn_copy, "copy", "codexPrimaryBtn", "复制到剪贴板", self.copy_to_clipboard),
         ]:
             btn.setObjectName(obj_name)
             btn.setFocusPolicy(Qt.NoFocus)
@@ -16610,8 +16964,11 @@ class ImageEditorDialog(QDialog):
             btn.setFixedHeight(30)
             btn.setToolTip(tip)
             btn.setCursor(Qt.PointingHandCursor)
-            if icon_name:
-                c = "#FFFFFF" if obj_name == "codexPrimaryBtn" else "#1B1B1B"
+            if icon_name == "share_phone":
+                btn.setIcon(create_menu_icon("share_phone", "#374151", 14))
+                btn.setIconSize(QSize(14, 14))
+            elif icon_name:
+                c = "#FFFFFF" if obj_name == "codexPrimaryBtn" else "#374151"
                 ico = QIcon()
                 ico.addPixmap(VectorIconFactory.create_pixmap(icon_name, QColor(c)), QIcon.Normal, QIcon.Off)
                 btn.setIcon(ico)
@@ -18193,8 +18550,8 @@ class _HotkeyInnerEdit(QLineEdit):
         self._original_val = self.text()
         self.setText("按下快捷键...")
         self.setStyleSheet(
-            "border: 1px solid #005FB8; border-bottom: 2px solid #005FB8; "
-            "background: #EAF3FC; color: #005FB8; font-weight: 600; border-radius: 4px;"
+            "border: 1.5px solid #4185F1; "
+            "background: #EFF5FF; color: #4185F1; font-weight: 600; border-radius: 8px;"
         )
         self.recordingStateChanged.emit(True)
 
@@ -19034,33 +19391,45 @@ def cleanup_update_leftovers():
 
 
 class SettingsDialog(QDialog):
-    """系统偏好设置面板（WinUI 3 Gallery / Fluent 2 NavigationView + SettingsCard 风格）"""
+    """系统偏好设置面板（Antigravity 无边框全圆角双栏搜索 + 合并圆角白卡风格）"""
+    SHADOW_PAD = 12
+    CORNER_RADIUS = 14.0
+
     def __init__(self, parent=None, hotkey_mgr=None):
         super().__init__(parent)
         self.hotkey_mgr = hotkey_mgr
         self._ai_keys_buf = {}
+        self._ai_custom_keys_buf = {}
         self._ai_ocr_models_buf = {}
         self._ai_trans_models_buf = {}
         self._ai_urls_buf = {}
         self._cur_ocr_provider = "zhipu"
         self._cur_trans_provider = "volc"
         self._syncing_ai_fields = False
-        self.setWindowTitle("系统设置 - Capture")
-        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
-        self.resize(820, 580)
-        self.setMinimumSize(700, 460)
-        self.setAttribute(Qt.WA_StyledBackground, True)
+        self._page_sections = {}  # page_idx -> list[(section_lbl, card)]
+        self._drag_offset = None
+        self.setWindowTitle("设置 - Capture")
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.resize(880 + self.SHADOW_PAD * 2, 620 + self.SHADOW_PAD * 2)
+        self.setMinimumSize(740 + self.SHADOW_PAD * 2, 480 + self.SHADOW_PAD * 2)
         self._apply_codex_qss()
 
-        root_layout = QHBoxLayout(self)
-        root_layout.setContentsMargins(0, 0, 0, 0)
+        outer_lay = QVBoxLayout(self)
+        outer_lay.setContentsMargins(self.SHADOW_PAD, self.SHADOW_PAD, self.SHADOW_PAD, self.SHADOW_PAD)
+        outer_lay.setSpacing(0)
+
+        shell_frame = QFrame()
+        shell_frame.setObjectName("agDialogShell")
+        root_layout = QHBoxLayout(shell_frame)
+        root_layout.setContentsMargins(1, 1, 1, 1)
         root_layout.setSpacing(0)
         root_layout.addWidget(self._build_sidebar())
 
         right_shell = QWidget()
         right_shell.setObjectName("fluentRightShell")
         shell_lay = QVBoxLayout(right_shell)
-        shell_lay.setContentsMargins(0, 6, 0, 0)
+        shell_lay.setContentsMargins(0, 0, 0, 0)
         shell_lay.setSpacing(0)
 
         main_pane = QWidget()
@@ -19073,198 +19442,246 @@ class SettingsDialog(QDialog):
         self.pages = QStackedWidget()
         self.pages.setObjectName("codexPages")
         self.pages.setStyleSheet("QStackedWidget#codexPages { background: transparent; border: none; }")
-        self.pages.addWidget(self._build_hotkeys_page())
-        self.pages.addWidget(self._build_general_page())
-        self.pages.addWidget(self._build_ai_page())
-        self.pages.addWidget(self._build_update_page())
+        self.pages.addWidget(self._build_general_page(0))
+        self.pages.addWidget(self._build_hotkeys_page(1))
+        self.pages.addWidget(self._build_ai_page(2))
+        self.pages.addWidget(self._build_update_page(3))
         pane_lay.addWidget(self.pages, 1)
 
         shell_lay.addWidget(main_pane, 1)
         shell_lay.addWidget(self._build_footer())
         root_layout.addWidget(right_shell, 1)
+        outer_lay.addWidget(shell_frame, 1)
+        self._switch_page(0)
         self._load_current_values()
+
+    def paintEvent(self, event):
+        _paint_ag_frameless_shell(self, self.SHADOW_PAD, self.CORNER_RADIUS)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            child = self.childAt(event.pos())
+            if not isinstance(child, (QPushButton, QLineEdit, QComboBox, QSpinBox, QSlider, QAbstractButton)):
+                self._drag_offset = event.globalPos() - self.frameGeometry().topLeft()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and (event.buttons() & Qt.LeftButton):
+            self.move(event.globalPos() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._drag_offset is not None:
+            self._drag_offset = None
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def _apply_codex_qss(self):
         self.setStyleSheet("""
             QDialog {
-                background: #F3F3F3;
-                color: #1B1B1B;
-                font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI Emoji", sans-serif;
+                background: transparent;
+                color: #111827;
+                font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
             }
-            QDialog QLabel, QDialog QPushButton, QDialog QLineEdit, QDialog QComboBox {
-                font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI Emoji", sans-serif;
+            QDialog QLabel, QDialog QPushButton, QDialog QLineEdit, QDialog QComboBox, QDialog QSpinBox {
+                font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+            }
+            QFrame#agDialogShell {
+                background: transparent;
+                border: none;
+                border-radius: 14px;
             }
             QWidget#codexSidebar {
-                background: #F3F3F3;
-                border: none;
+                background: #F8F9FA;
+                border-right: 1px solid #EBECEF;
+                border-top-left-radius: 13px;
+                border-bottom-left-radius: 13px;
             }
             QWidget#fluentRightShell {
-                background: #F3F3F3;
+                background: #FFFFFF;
+                border-top-right-radius: 13px;
+                border-bottom-right-radius: 13px;
             }
             QWidget#codexMainPane {
-                background: #F9F9F9;
-                border-top: 1px solid #E5E5E5;
-                border-left: 1px solid #E5E5E5;
-                border-top-left-radius: 8px;
+                background: transparent;
+                border: none;
             }
             QWidget#codexHeader {
                 background: transparent;
                 border: none;
             }
             QWidget#codexFooter {
-                background: #F3F3F3;
-                border-top: 1px solid #E5E5E5;
+                background: transparent;
+                border: none;
+                border-bottom-right-radius: 13px;
             }
-            QFrame#fluentCardGroup {
+            QPushButton#agCloseBtn {
+                background: transparent;
+                border: none;
+                border-radius: 8px;
+            }
+            QPushButton#agCloseBtn:hover {
+                background: #F3F4F6;
+            }
+            QPushButton#agCloseBtn:pressed {
+                background: #E5E7EB;
+            }
+            QFrame#agSearchBox {
+                background: #EFF1F4;
+                border: 1px solid #E5E7EB;
+                border-radius: 17px;
+            }
+            QFrame#agSearchBox:hover {
+                border-color: #D1D5DB;
+            }
+            QLineEdit#agSearchInput {
+                background: transparent;
+                border: none;
+                padding: 0 4px;
+                font-size: 12.5px;
+                color: #111827;
+            }
+            QLabel#agSideGroupLabel {
+                font-size: 11.5px;
+                font-weight: 500;
+                color: #8E9299;
+                padding: 12px 10px 4px 10px;
+                background: transparent;
+            }
+            QFrame#agSettingsGroupCard {
+                background: #FFFFFF;
+                border: 1px solid #E5E7EB;
+                border-radius: 12px;
+            }
+            QFrame#agSettingsRow {
                 background: transparent;
                 border: none;
             }
-            QFrame#fluentSettingsCard {
-                background: #FFFFFF;
-                border: 1px solid #E5E5E5;
-                border-radius: 6px;
-            }
-            QFrame#fluentSettingsCard:hover {
-                background: #FCFCFC;
-                border-color: #DCDCDC;
+            QFrame#agRowDivider {
+                background: #F1F2F4;
+                border: none;
             }
             QLabel#codexSectionLabel {
-                font-size: 13px;
+                font-size: 13.5px;
                 font-weight: 600;
-                color: #1B1B1B;
-                padding: 8px 2px 2px 2px;
+                color: #111827;
+                padding: 10px 2px 4px 2px;
                 background: transparent;
             }
             QPushButton#codexNavBtn {
                 background: transparent;
-                color: #1B1B1B;
+                color: #374151;
                 border: none;
-                border-radius: 5px;
-                padding: 0 12px;
-                height: 36px;
+                border-radius: 8px;
+                padding: 0 10px;
+                height: 34px;
                 text-align: left;
-                font-size: 13.5px;
+                font-size: 13px;
                 font-weight: 400;
             }
             QPushButton#codexNavBtn:hover {
-                background: #E9E9E9;
-            }
-            QPushButton#codexNavBtn:pressed {
-                background: #E2E2E2;
+                background: #EFEFF2;
+                color: #111827;
             }
             QPushButton#codexNavBtn:checked {
-                background: #EAEAEA;
-                color: #1B1B1B;
+                background: #E8EAED;
+                color: #111827;
                 font-weight: 600;
             }
             QLineEdit {
                 background: #FFFFFF;
-                border: 1px solid #E5E5E5;
-                border-bottom: 1px solid #8A8A8A;
-                border-radius: 4px;
-                padding: 3px 10px;
+                border: 1px solid #E5E7EB;
+                border-radius: 8px;
+                padding: 4px 10px;
                 font-size: 12.5px;
-                color: #1B1B1B;
+                color: #111827;
                 min-height: 24px;
             }
             QLineEdit:hover {
-                background: #FCFCFC;
-                border-color: #DCDCDC;
-                border-bottom-color: #707070;
+                border-color: #CBD5E1;
             }
             QLineEdit:focus {
                 background: #FFFFFF;
-                border: 1px solid #E5E5E5;
-                border-bottom: 2px solid #005FB8;
+                border: 1.5px solid #4185F1;
             }
             QLineEdit#codexHotkeyEdit {
-                background: #FBFBFB;
-                border: 1px solid #E5E5E5;
-                border-bottom: 1px solid #C5C5C5;
-                border-radius: 4px;
-                padding: 2px 8px;
+                background: #F8F9FA;
+                border: 1px solid #E5E7EB;
+                border-radius: 8px;
+                padding: 3px 10px;
                 font-family: "Cascadia Mono", "Cascadia Code", "Consolas", "Microsoft YaHei UI", monospace;
                 font-size: 12px;
                 font-weight: 600;
-                color: #1B1B1B;
+                color: #111827;
             }
             QLineEdit#codexHotkeyEdit:hover {
-                background: #F5F5F5;
-                border-color: #DCDCDC;
+                background: #F1F3F5;
+                border-color: #CBD5E1;
             }
             QComboBox {
                 background: #FFFFFF;
-                border: 1px solid #E5E5E5;
-                border-bottom: 1px solid #C5C5C5;
-                border-radius: 4px;
-                padding: 3px 26px 3px 10px;
+                border: 1px solid #E5E7EB;
+                border-radius: 8px;
+                padding: 4px 26px 4px 10px;
                 font-size: 12.5px;
-                color: #1B1B1B;
+                color: #111827;
                 min-height: 24px;
             }
             QComboBox:hover {
-                background: #F9F9F9;
+                background: #F9FAFB;
+                border-color: #CBD5E1;
             }
             QComboBox:focus {
-                border: 1px solid #E5E5E5;
-                border-bottom: 2px solid #005FB8;
+                border: 1.5px solid #4185F1;
             }
             QComboBox::drop-down {
                 border: none;
                 width: 24px;
                 background: transparent;
             }
-            QComboBox QAbstractItemView {
-                background: #FFFFFF;
-                border: 1px solid #E5E5E5;
-                border-radius: 6px;
-                padding: 4px;
-                color: #1B1B1B;
-                selection-background-color: #F0F0F0;
-                selection-color: #1B1B1B;
-                outline: none;
-            }
             QPushButton#codexPrimaryBtn {
-                background: #005FB8;
+                background: #4185F1;
                 color: #FFFFFF;
-                border: 1px solid #005FB8;
-                border-bottom: 1px solid #003E73;
-                border-radius: 4px;
-                padding: 0 16px;
+                border: none;
+                border-radius: 8px;
+                padding: 0 18px;
                 font-size: 13px;
                 font-weight: 600;
             }
             QPushButton#codexPrimaryBtn:hover {
-                background: #196FBF;
-                border-color: #196FBF;
+                background: #3375E2;
             }
             QPushButton#codexPrimaryBtn:pressed {
-                background: #004E96;
+                background: #2664CC;
             }
             QPushButton#codexSecondaryBtn {
                 background: #FFFFFF;
-                color: #1B1B1B;
-                border: 1px solid #E5E5E5;
-                border-bottom: 1px solid #C5C5C5;
-                border-radius: 4px;
-                padding: 0 12px;
+                color: #374151;
+                border: 1px solid #E5E7EB;
+                border-radius: 8px;
+                padding: 0 14px;
                 font-size: 12.5px;
-                font-weight: 400;
+                font-weight: 500;
             }
             QPushButton#codexSecondaryBtn:hover {
-                background: #F6F6F6;
+                background: #F3F4F6;
+                color: #111827;
             }
             QPushButton#codexSecondaryBtn:pressed {
-                background: #EFEFEF;
+                background: #E5E7EB;
             }
             QPushButton#codexIconBtn {
                 background: #FFFFFF;
-                border: 1px solid #E5E5E5;
-                border-bottom: 1px solid #C5C5C5;
-                border-radius: 4px;
+                border: 1px solid #E5E7EB;
+                border-radius: 8px;
             }
             QPushButton#codexIconBtn:hover {
-                background: #F6F6F6;
+                background: #F3F4F6;
             }
             QScrollArea {
                 background: transparent;
@@ -19272,16 +19689,16 @@ class SettingsDialog(QDialog):
             }
             QScrollBar:vertical {
                 background: transparent;
-                width: 8px;
+                width: 7px;
                 margin: 4px 2px;
             }
             QScrollBar::handle:vertical {
-                background: #C5C5C5;
+                background: #D4D4D8;
                 min-height: 28px;
                 border-radius: 3px;
             }
             QScrollBar::handle:vertical:hover {
-                background: #9E9E9E;
+                background: #A1A1AA;
             }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
                 height: 0px;
@@ -19291,73 +19708,97 @@ class SettingsDialog(QDialog):
     def _build_sidebar(self):
         sidebar = QWidget()
         sidebar.setObjectName("codexSidebar")
-        sidebar.setFixedWidth(214)
+        sidebar.setFixedWidth(222)
         side_lay = QVBoxLayout(sidebar)
-        side_lay.setContentsMargins(10, 14, 10, 14)
-        side_lay.setSpacing(4)
+        side_lay.setContentsMargins(12, 14, 12, 12)
+        side_lay.setSpacing(2)
 
-        brand_row = QHBoxLayout()
-        brand_row.setContentsMargins(8, 2, 6, 14)
-        brand_row.setSpacing(10)
-        brand_icon = QLabel()
-        brand_icon.setPixmap(_create_codex_icon("brand", size=24).pixmap(24, 24))
-        brand_icon.setFixedSize(24, 24)
-        brand_row.addWidget(brand_icon)
+        # 顶部胶囊搜索框（参考 Antigravity 搜索设置）
+        search_box = QFrame()
+        search_box.setObjectName("agSearchBox")
+        search_box.setFixedHeight(34)
+        sb_lay = QHBoxLayout(search_box)
+        sb_lay.setContentsMargins(10, 0, 8, 0)
+        sb_lay.setSpacing(6)
+        search_ico = QLabel()
+        search_ico.setPixmap(create_menu_icon("search", "#9CA3AF", 14).pixmap(14, 14))
+        search_ico.setFixedSize(14, 14)
+        sb_lay.addWidget(search_ico)
+        self.input_search = QLineEdit()
+        self.input_search.setObjectName("agSearchInput")
+        self.input_search.setPlaceholderText("搜索设置")
+        self.input_search.setClearButtonEnabled(True)
+        self.input_search.textChanged.connect(self._on_search_changed)
+        sb_lay.addWidget(self.input_search, 1)
+        side_lay.addWidget(search_box)
 
-        brand_title = QLabel("Capture")
-        brand_title.setStyleSheet("font-size: 14.5px; font-weight: 600; color: #1B1B1B; letter-spacing: -0.2px;")
-        brand_row.addWidget(brand_title)
-
-        badge_ver = QLabel(f"v{APP_VERSION}")
-        badge_ver.setStyleSheet(f"""
-            background: #E8E8E8;
-            color: #5C5C5C;
-            border-radius: 4px;
-            padding: 1px 6px;
-            font-family: {CODEX_MONO_FAMILY};
-            font-size: 10.5px;
-            font-weight: 600;
-        """)
-        brand_row.addWidget(badge_ver)
-        brand_row.addStretch()
-        side_lay.addLayout(brand_row)
-
+        # 分组侧栏导航（完全模仿 Antigravity 分组层级）
         self._nav_specs = [
-            ("shortcuts", "快捷键", "快捷键", True),
-            ("general", "通用与保存", "通用与保存", False),
-            ("ai", "AI 与翻译", "AI 与翻译", False),
-            ("update", "软件更新", "软件更新", False),
+            ("偏好设置", "settings", "常规", "常规", False),
+            (None, "keyboard", "键盘快捷键", "键盘快捷键", True),
+            ("智能引擎", "sparkle", "AI 与翻译", "AI 与翻译", False),
+            ("系统", "update", "软件更新", "软件更新", False),
         ]
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
         self._nav_buttons = []
 
-        for idx, (icon_key, nav_label, _, _) in enumerate(self._nav_specs):
+        for idx, (group_hdr, icon_key, nav_label, _, _) in enumerate(self._nav_specs):
+            if group_hdr:
+                gl = QLabel(group_hdr)
+                gl.setObjectName("agSideGroupLabel")
+                side_lay.addWidget(gl)
             btn = _FluentNavButton(f"  {nav_label}")
             btn.setObjectName("codexNavBtn")
             btn.setCheckable(True)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setIconSize(QSize(16, 16))
-            btn.setIcon(_create_codex_icon(icon_key, "#005FB8" if idx == 0 else "#5C5C5C", 16))
+            btn.setIcon(create_menu_icon(icon_key, "#111827" if idx == 0 else "#6B7280", 16))
             if idx == 0:
                 btn.setChecked(True)
             btn.clicked.connect(lambda checked, i=idx: self._switch_page(i))
             self._nav_group.addButton(btn, idx)
-            self._nav_buttons.append((btn, icon_key))
+            self._nav_buttons.append((btn, icon_key, nav_label))
             side_lay.addWidget(btn)
 
         side_lay.addStretch(1)
+
+        # 底部简洁应用标识（对应 Antigravity 左下角栏）
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet("background: #EBECEF; border: none;")
+        side_lay.addWidget(sep)
+
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(6, 10, 6, 2)
+        brand_row.setSpacing(10)
+        brand_icon = QLabel()
+        brand_icon.setPixmap(_load_capture_brand_pixmap(28))
+        brand_icon.setFixedSize(28, 28)
+        brand_row.addWidget(brand_icon)
+
+        brand_col = QVBoxLayout()
+        brand_col.setContentsMargins(0, 0, 0, 0)
+        brand_col.setSpacing(0)
+        brand_title = QLabel("Capture")
+        brand_title.setStyleSheet("font-size: 13px; font-weight: 600; color: #111827; background: transparent;")
+        brand_sub = QLabel(f"v{APP_VERSION}")
+        brand_sub.setStyleSheet(f"font-family: {CODEX_MONO_FAMILY}; font-size: 11px; color: #6B7280; background: transparent;")
+        brand_col.addWidget(brand_title)
+        brand_col.addWidget(brand_sub)
+        brand_row.addLayout(brand_col, 1)
+        side_lay.addLayout(brand_row)
         return sidebar
 
     def _build_header(self):
         header = QWidget()
         header.setObjectName("codexHeader")
         hdr_lay = QHBoxLayout(header)
-        hdr_lay.setContentsMargins(28, 20, 28, 8)
-        hdr_lay.setSpacing(12)
+        hdr_lay.setContentsMargins(36, 22, 20, 10)
+        hdr_lay.setSpacing(10)
 
-        self.lbl_page_title = QLabel(self._nav_specs[0][2])
-        self.lbl_page_title.setStyleSheet("font-size: 22px; font-weight: 600; color: #1B1B1B; background: transparent;")
+        self.lbl_page_title = QLabel(self._nav_specs[0][3])
+        self.lbl_page_title.setStyleSheet("font-size: 21px; font-weight: 600; color: #111827; background: transparent;")
         hdr_lay.addWidget(self.lbl_page_title, 1)
 
         self.btn_reset_hk = QPushButton("恢复默认快捷键")
@@ -19365,18 +19806,53 @@ class SettingsDialog(QDialog):
         self.btn_reset_hk.setFixedHeight(32)
         self.btn_reset_hk.setCursor(Qt.PointingHandCursor)
         self.btn_reset_hk.clicked.connect(self._reset_default_hotkeys)
+        self.btn_reset_hk.setVisible(False)
         hdr_lay.addWidget(self.btn_reset_hk, 0, Qt.AlignVCenter)
+
+        btn_close = QPushButton()
+        btn_close.setObjectName("agCloseBtn")
+        btn_close.setFixedSize(32, 32)
+        btn_close.setCursor(Qt.PointingHandCursor)
+        btn_close.setIcon(create_menu_icon("close", "#6B7280", 15))
+        btn_close.setIconSize(QSize(15, 15))
+        btn_close.clicked.connect(self.close)
+        hdr_lay.addWidget(btn_close, 0, Qt.AlignTop)
         return header
 
-    def _add_section_label(self, parent_layout, title):
+    def _add_section(self, page_idx, parent_layout, title, card):
         lbl = QLabel(title)
         lbl.setObjectName("codexSectionLabel")
         parent_layout.addWidget(lbl)
+        parent_layout.addWidget(card)
+        self._page_sections.setdefault(page_idx, []).append((lbl, card))
 
-    def _build_hotkeys_page(self):
+    def _on_search_changed(self, text):
+        q = (text or "").strip()
+        first_match_page = None
+        for idx, (btn, icon_key, base_label) in enumerate(self._nav_buttons):
+            sections = self._page_sections.get(idx, [])
+            page_hits = 0
+            for lbl, card in sections:
+                hits = card.apply_search_filter(q)
+                lbl.setVisible(hits > 0)
+                page_hits += hits
+            if q:
+                btn.setText(f"  {base_label} ({page_hits})" if page_hits > 0 else f"  {base_label}")
+                if page_hits > 0 and first_match_page is None:
+                    first_match_page = idx
+            else:
+                btn.setText(f"  {base_label}")
+        if q and first_match_page is not None:
+            cur_hits = sum(
+                1 for lbl, _c in self._page_sections.get(self.pages.currentIndex(), [])
+                if lbl.isVisible()
+            )
+            if cur_hits == 0:
+                self._switch_page(first_match_page)
+
+    def _build_hotkeys_page(self, page_idx):
         p0_scroll, p0_lay = self._make_scroll_page()
 
-        self._add_section_label(p0_lay, "核心截图与录制")
         card_hk_core = CodexCard()
         self.input_hk_snip = HotkeyRecorderWidget("默认 F1")
         card_hk_core.add_row("屏幕截图", "", self.input_hk_snip)
@@ -19386,40 +19862,38 @@ class SettingsDialog(QDialog):
         card_hk_core.add_row("贴图置顶", "", self.input_hk_pin)
         self.input_hk_rec = HotkeyRecorderWidget("默认 F4")
         card_hk_core.add_row("屏幕录制", "", self.input_hk_rec)
-        p0_lay.addWidget(card_hk_core)
+        self._add_section(page_idx, p0_lay, "核心截图与录制", card_hk_core)
 
-        self._add_section_label(p0_lay, "效率工具与窗口")
         card_hk_tools = CodexCard()
         self.input_hk_drawer = HotkeyRecorderWidget("默认 Ctrl+1")
-        card_hk_tools.add_row("贴图储藏柜总开关", "", self.input_hk_drawer)
+        card_hk_tools.add_row("贴图抽屉开关", "", self.input_hk_drawer)
         self.input_hk_text_drawer = HotkeyRecorderWidget("默认 Ctrl+2")
-        card_hk_tools.add_row("文本抽屉总开关", "", self.input_hk_text_drawer)
+        card_hk_tools.add_row("文本抽屉开关", "", self.input_hk_text_drawer)
         self.input_hk_toggle_pins = HotkeyRecorderWidget("默认 Ctrl+Alt+H")
-        card_hk_tools.add_row("隐藏/恢复全部贴图", "", self.input_hk_toggle_pins)
+        card_hk_tools.add_row("隐藏 / 恢复全部贴图", "", self.input_hk_toggle_pins)
         self.input_hk_paste_pin = HotkeyRecorderWidget("默认 Ctrl+Alt+V")
-        card_hk_tools.add_row("剪贴板图片直接贴图", "", self.input_hk_paste_pin)
+        card_hk_tools.add_row("剪贴板图片贴图", "", self.input_hk_paste_pin)
         self.input_hk_restore_click_through = HotkeyRecorderWidget("默认 Ctrl+Alt+T")
-        card_hk_tools.add_row("解除贴图鼠标穿透", "", self.input_hk_restore_click_through)
+        card_hk_tools.add_row("解除鼠标穿透", "", self.input_hk_restore_click_through)
         self.input_hk_pin_border = HotkeyRecorderWidget("点击录制")
         card_hk_tools.add_row("切换贴图边框", "", self.input_hk_pin_border)
         self.input_hk_win_pin = HotkeyRecorderWidget("点击录制")
-        card_hk_tools.add_row("窗口置顶 (DeskPin)", "", self.input_hk_win_pin)
+        card_hk_tools.add_row("窗口置顶", "", self.input_hk_win_pin)
         self.input_hk_scroll = HotkeyRecorderWidget("点击录制")
         card_hk_tools.add_row("滚动长截图", "", self.input_hk_scroll)
         self.input_hk_history = HotkeyRecorderWidget("点击录制")
-        card_hk_tools.add_row("截图历史记录", "", self.input_hk_history)
+        card_hk_tools.add_row("截图历史", "", self.input_hk_history)
         self.input_hk_settings = HotkeyRecorderWidget("点击录制")
         card_hk_tools.add_row("打开系统设置", "", self.input_hk_settings)
-        p0_lay.addWidget(card_hk_tools)
+        self._add_section(page_idx, p0_lay, "效率工具与窗口", card_hk_tools)
 
-        self._add_section_label(p0_lay, "截图工具栏（仅编辑时生效）")
         card_hk_toolbar = CodexCard()
         self.toolbar_hk_inputs = {}
         for cfg_key, _action_id, _kind, label, _desc in TOOLBAR_TOOL_HOTKEY_SPECS:
             recorder = HotkeyRecorderWidget("点击录制")
             card_hk_toolbar.add_row(label, "", recorder)
             self.toolbar_hk_inputs[cfg_key] = recorder
-        p0_lay.addWidget(card_hk_toolbar)
+        self._add_section(page_idx, p0_lay, "截图工具栏", card_hk_toolbar)
 
         for _hk_widget in self._all_hotkey_widgets():
             _hk_widget.recordingStateChanged.connect(self._on_hotkey_recording_state_changed)
@@ -19427,24 +19901,23 @@ class SettingsDialog(QDialog):
         p0_lay.addStretch(1)
         return p0_scroll
 
-    def _build_general_page(self):
+    def _build_general_page(self, page_idx):
         p1_scroll, p1_lay = self._make_scroll_page()
 
-        self._add_section_label(p1_lay, "保存与导出")
         card_save = CodexCard()
         dir_wrap = QWidget()
         dir_wrap.setObjectName("codexDirWrap")
         dir_wrap.setStyleSheet("QWidget#codexDirWrap { background: transparent; }")
-        dir_wrap.setFixedSize(295, 32)
+        dir_wrap.setFixedSize(310, 34)
         dir_box = QHBoxLayout(dir_wrap)
         dir_box.setContentsMargins(0, 0, 0, 0)
         dir_box.setSpacing(6)
         self.input_save_dir = QLineEdit()
-        self.input_save_dir.setFixedHeight(32)
+        self.input_save_dir.setFixedHeight(34)
         dir_box.addWidget(self.input_save_dir, 1)
-        btn_browse_dir = QPushButton("浏览...")
+        btn_browse_dir = QPushButton("浏览")
         btn_browse_dir.setObjectName("codexSecondaryBtn")
-        btn_browse_dir.setFixedHeight(32)
+        btn_browse_dir.setFixedHeight(34)
         btn_browse_dir.setCursor(Qt.PointingHandCursor)
         btn_browse_dir.clicked.connect(self._browse_save_dir)
         dir_box.addWidget(btn_browse_dir)
@@ -19453,9 +19926,10 @@ class SettingsDialog(QDialog):
         self.cb_auto_save = CodexSwitch()
         card_save.add_row("静默自动保存", "", self.cb_auto_save)
 
-        self.combo_format = CodexComboBox()
-        self.combo_format.setFixedWidth(185)
-        self.combo_format.addItems(["PNG (*.png)", "JPEG (*.jpg)", "WebP (*.webp)"])
+        self.combo_format = AgSegmentedControl()
+        self.combo_format.addItem("PNG", "png")
+        self.combo_format.addItem("JPEG", "jpg")
+        self.combo_format.addItem("WebP", "webp")
         card_save.add_row("默认输出格式", "", self.combo_format)
 
         qual_wrap = QWidget()
@@ -19465,38 +19939,37 @@ class SettingsDialog(QDialog):
         qual_box = QHBoxLayout(qual_wrap)
         qual_box.setContentsMargins(0, 0, 0, 0)
         qual_box.setSpacing(10)
-        self.slider_quality = CodexSlider(Qt.Horizontal)
+        self.slider_quality = CodexSlider(Qt.Horizontal, value_formatter=lambda v: f"{v}%")
         self.slider_quality.setRange(70, 100)
         self.slider_quality.setValue(95)
         self.lbl_qual_val = QLabel("95%")
         self.lbl_qual_val.setFixedWidth(40)
         self.lbl_qual_val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.lbl_qual_val.setStyleSheet(
-            f"QLabel {{ font-family: {CODEX_MONO_FAMILY}; font-size: 12px; font-weight: 600; color: #0D0D0D; }}"
+            f"QLabel {{ font-family: {CODEX_MONO_FAMILY}; font-size: 12px; font-weight: 600; color: #111827; }}"
         )
         self.slider_quality.valueChanged.connect(lambda v: self.lbl_qual_val.setText(f"{v}%"))
         qual_box.addWidget(self.slider_quality, 1)
         qual_box.addWidget(self.lbl_qual_val)
         card_save.add_row("JPEG / WebP 画质", "", qual_wrap)
-        p1_lay.addWidget(card_save)
+        self._add_section(page_idx, p1_lay, "保存与导出", card_save)
 
-        self._add_section_label(p1_lay, "启动与工作区交互")
         card_ux = CodexCard()
         self.cb_auto_start = CodexSwitch()
         card_ux.add_row("开机自启动", "", self.cb_auto_start)
         self.cb_show_mode_hints = CodexSwitch()
         card_ux.add_row("快捷操作指引条", "", self.cb_show_mode_hints)
         self.cb_drawer_hover = CodexSwitch()
-        card_ux.add_row("开启贴图储藏柜", "", self.cb_drawer_hover)
+        card_ux.add_row("开启贴图抽屉", "", self.cb_drawer_hover)
         self.spin_drawer_video_max_mb = QSpinBox()
         self.spin_drawer_video_max_mb.setRange(10, 2048)
         self.spin_drawer_video_max_mb.setSingleStep(10)
         self.spin_drawer_video_max_mb.setSuffix(" MB")
-        self.spin_drawer_video_max_mb.setFixedSize(120, 32)
+        self.spin_drawer_video_max_mb.setFixedSize(116, 32)
         self.spin_drawer_video_max_mb.setStyleSheet(
-            "QSpinBox { background: #FFFFFF; color: #1B1B1B; border: 1px solid #E5E5E5; "
-            "border-bottom: 1px solid #C5C5C5; border-radius: 4px; padding: 2px 8px; font-size: 12.5px; } "
-            "QSpinBox:focus { border: 1px solid #E5E5E5; border-bottom: 2px solid #005FB8; }"
+            "QSpinBox { background: #FFFFFF; color: #111827; border: 1px solid #E5E7EB; "
+            "border-radius: 8px; padding: 2px 10px; font-size: 12.5px; } "
+            "QSpinBox:focus { border: 1.5px solid #4185F1; }"
         )
         card_ux.add_row("抽屉视频大小上限", "", self.spin_drawer_video_max_mb)
         self.cb_text_drawer_enabled = CodexSwitch()
@@ -19504,49 +19977,48 @@ class SettingsDialog(QDialog):
         self.cb_text_drawer_remove_on_drop = CodexSwitch()
         card_ux.add_row("文本拖出后自动移除", "", self.cb_text_drawer_remove_on_drop)
         self.cb_text_drawer_drag_sync_clipboard = CodexSwitch()
-        card_ux.add_row("拖动文本时同步复制到剪贴板", "", self.cb_text_drawer_drag_sync_clipboard)
+        card_ux.add_row("拖动文本同步复制", "", self.cb_text_drawer_drag_sync_clipboard)
         self.cb_pin_border = CodexSwitch()
         card_ux.add_row("显示贴图边框", "", self.cb_pin_border)
-        p1_lay.addWidget(card_ux)
+        self._add_section(page_idx, p1_lay, "应用", card_ux)
         p1_lay.addStretch(1)
         return p1_scroll
 
     @staticmethod
     def _make_secret_key_input(placeholder):
         wrap = QWidget()
-        wrap.setFixedSize(275, 32)
+        wrap.setFixedSize(280, 34)
         box = QHBoxLayout(wrap)
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(6)
         edit = QLineEdit()
-        edit.setFixedHeight(32)
+        edit.setFixedHeight(34)
         edit.setEchoMode(QLineEdit.Password)
         edit.setPlaceholderText(placeholder)
         box.addWidget(edit, 1)
         btn = QPushButton()
         btn.setObjectName("codexIconBtn")
-        btn.setFixedSize(32, 32)
+        btn.setFixedSize(34, 34)
         btn.setCursor(Qt.PointingHandCursor)
-        btn.setIcon(_create_codex_icon("eye", "#52525B", 16))
+        btn.setIcon(create_menu_icon("eye_on", "#6B7280", 16))
 
         def _toggle():
             is_pwd = edit.echoMode() == QLineEdit.Password
             edit.setEchoMode(QLineEdit.Normal if is_pwd else QLineEdit.Password)
-            btn.setIcon(_create_codex_icon("eye_off" if is_pwd else "eye", "#0D0D0D" if is_pwd else "#52525B", 16))
+            btn.setIcon(create_menu_icon("eye_off" if is_pwd else "eye_on", "#111827" if is_pwd else "#6B7280", 16))
 
         btn.clicked.connect(_toggle)
         box.addWidget(btn)
         return wrap, edit
 
-    def _build_ai_page(self):
+    def _build_ai_page(self, page_idx):
         p2_scroll, p2_lay = self._make_scroll_page()
 
-        self._add_section_label(p2_lay, "AI 多模态文字识别 (OCR)")
         card_ocr = CodexCard()
         self.cb_ai_ocr = CodexSwitch()
-        card_ocr.add_row("启用 AI 多模态识图", "", self.cb_ai_ocr)
+        card_ocr.add_row("启用 AI 识图", "", self.cb_ai_ocr)
         self.cb_ocr_sea_langs = CodexSwitch()
-        card_ocr.add_row("启用东南亚语言扩展 (泰/越/菲)", "", self.cb_ocr_sea_langs)
+        card_ocr.add_row("东南亚语言扩展 (泰/越/菲)", "", self.cb_ocr_sea_langs)
 
         self.combo_ocr_lang_mode = CodexComboBox()
         self.combo_ocr_lang_mode.setFixedWidth(220)
@@ -19555,7 +20027,7 @@ class SettingsDialog(QDialog):
         self.combo_ocr_lang_mode.addItem("手动优先：泰语 (tha)", "tha")
         self.combo_ocr_lang_mode.addItem("手动优先：越南语 (vie)", "vie")
         self.combo_ocr_lang_mode.addItem("手动优先：菲律宾语 (fil)", "fil")
-        card_ocr.add_row("本地 OCR 语言模式", "", self.combo_ocr_lang_mode)
+        card_ocr.add_row("本地 OCR 语言", "", self.combo_ocr_lang_mode)
 
         self.combo_ocr_provider = CodexComboBox()
         self.combo_ocr_provider.setFixedWidth(220)
@@ -19570,23 +20042,22 @@ class SettingsDialog(QDialog):
 
         self.input_ocr_model = QLineEdit()
         self.input_ocr_model.setFixedWidth(240)
-        card_ocr.add_row("识图模型名称", "", self.input_ocr_model)
+        card_ocr.add_row("识图模型", "", self.input_ocr_model)
 
         self.input_ocr_url = QLineEdit()
         self.input_ocr_url.setFixedWidth(240)
-        self.input_ocr_url.setPlaceholderText("留空使用官方默认地址 (仅限 HTTPS 或本机)")
+        self.input_ocr_url.setPlaceholderText("留空使用官方默认地址")
         self.input_ocr_url.textChanged.connect(lambda txt: self._sync_shared_provider_field("url", "ocr", txt))
-        card_ocr.add_row("自定义接口地址 (可选)", "", self.input_ocr_url)
+        card_ocr.add_row("自定义接口地址", "", self.input_ocr_url)
 
-        custom_key_ocr_wrap, self.input_ocr_custom_key = self._make_secret_key_input("仅用于自定义地址的独立 API Key")
+        custom_key_ocr_wrap, self.input_ocr_custom_key = self._make_secret_key_input("自定义地址独立 API Key")
         self.input_ocr_custom_key.textChanged.connect(lambda txt: self._sync_shared_provider_field("custom_key", "ocr", txt))
         card_ocr.add_row("自定义端点 API Key", "", custom_key_ocr_wrap)
-        p2_lay.addWidget(card_ocr)
+        self._add_section(page_idx, p2_lay, "文字识别 (OCR)", card_ocr)
 
-        self._add_section_label(p2_lay, "AI 大模型智能翻译")
         card_trans = CodexCard()
         self.cb_ai_trans = CodexSwitch()
-        card_trans.add_row("启用 AI 智能翻译", "", self.cb_ai_trans)
+        card_trans.add_row("启用 AI 翻译", "", self.cb_ai_trans)
 
         self.combo_trans_provider = CodexComboBox()
         self.combo_trans_provider.setFixedWidth(220)
@@ -19605,20 +20076,19 @@ class SettingsDialog(QDialog):
 
         self.input_trans_url = QLineEdit()
         self.input_trans_url.setFixedWidth(240)
-        self.input_trans_url.setPlaceholderText("留空使用官方默认地址 (仅限 HTTPS 或本机)")
+        self.input_trans_url.setPlaceholderText("留空使用官方默认地址")
         self.input_trans_url.textChanged.connect(lambda txt: self._sync_shared_provider_field("url", "trans", txt))
-        card_trans.add_row("自定义接口地址 (可选)", "", self.input_trans_url)
+        card_trans.add_row("自定义接口地址", "", self.input_trans_url)
 
-        custom_key_trans_wrap, self.input_trans_custom_key = self._make_secret_key_input("仅用于自定义地址的独立 API Key")
+        custom_key_trans_wrap, self.input_trans_custom_key = self._make_secret_key_input("自定义地址独立 API Key")
         self.input_trans_custom_key.textChanged.connect(lambda txt: self._sync_shared_provider_field("custom_key", "trans", txt))
         card_trans.add_row("自定义端点 API Key", "", custom_key_trans_wrap)
 
-        self.combo_trans_display = CodexComboBox()
-        self.combo_trans_display.setFixedWidth(220)
-        self.combo_trans_display.addItem("双栏对照（原图 / 译文）", "dialog")
-        self.combo_trans_display.addItem("单图覆盖（直接看译文）", "overlay")
+        self.combo_trans_display = AgSegmentedControl()
+        self.combo_trans_display.addItem("双栏对照", "dialog")
+        self.combo_trans_display.addItem("单图覆盖", "overlay")
         card_trans.add_row("翻译结果视图", "", self.combo_trans_display)
-        p2_lay.addWidget(card_trans)
+        self._add_section(page_idx, p2_lay, "智能翻译", card_trans)
         p2_lay.addStretch(1)
         return p2_scroll
 
@@ -19706,29 +20176,28 @@ class SettingsDialog(QDialog):
         self._cur_trans_provider = new_pid
         self._apply_trans_provider_inputs(new_pid)
 
-    def _build_update_page(self):
+    def _build_update_page(self, page_idx):
         p3_scroll, p3_lay = self._make_scroll_page()
 
-        self._add_section_label(p3_lay, "版本与更新通道")
         card_up = CodexCard()
         ver_pill = QLabel(f"v{APP_VERSION}")
         ver_pill.setObjectName("codexVerPill")
         ver_pill.setStyleSheet(f"""
             QLabel#codexVerPill {{
-                background: #F3F3F3;
-                border: 1px solid #E5E5E5;
-                border-radius: 4px;
-                padding: 3px 10px;
+                background: #F3F4F6;
+                border: 1px solid #E5E7EB;
+                border-radius: 12px;
+                padding: 3px 12px;
                 font-family: {CODEX_MONO_FAMILY};
                 font-size: 12px;
                 font-weight: 600;
-                color: #1B1B1B;
+                color: #111827;
             }}
         """)
-        card_up.add_row("当前运行版本", "", ver_pill)
+        card_up.add_row("当前版本", "", ver_pill)
 
         self.cb_auto_update = CodexSwitch()
-        card_up.add_row("启动时自动检查更新", "", self.cb_auto_update)
+        card_up.add_row("自动检查更新", "", self.cb_auto_update)
 
         up_btns_wrap = QWidget()
         up_btns_wrap.setObjectName("codexUpBtns")
@@ -19738,27 +20207,27 @@ class SettingsDialog(QDialog):
         up_btn_row.setSpacing(8)
         btn_check_update = QPushButton("检查更新")
         btn_check_update.setObjectName("codexPrimaryBtn")
-        btn_check_update.setFixedHeight(30)
+        btn_check_update.setFixedHeight(32)
         btn_check_update.setCursor(Qt.PointingHandCursor)
         btn_check_update.clicked.connect(self._check_updates_from_settings)
         up_btn_row.addWidget(btn_check_update)
 
-        btn_release_page = QPushButton("GitHub 发布页")
+        btn_release_page = QPushButton("发布页")
         btn_release_page.setObjectName("codexSecondaryBtn")
-        btn_release_page.setFixedHeight(30)
+        btn_release_page.setFixedHeight(32)
         btn_release_page.setCursor(Qt.PointingHandCursor)
         btn_release_page.clicked.connect(lambda: webbrowser.open(GITHUB_RELEASES_PAGE))
         up_btn_row.addWidget(btn_release_page)
-        card_up.add_row("手动检查更新", "", up_btns_wrap)
-        p3_lay.addWidget(card_up)
+        card_up.add_row("手动更新", "", up_btns_wrap)
+        self._add_section(page_idx, p3_lay, "版本与更新", card_up)
         p3_lay.addStretch(1)
         return p3_scroll
 
     def _build_footer(self):
-        footer = QWidget()
+        footer = _AgSoftFooterBar(round_left=False, round_right=True)
         footer.setObjectName("codexFooter")
         foot_lay = QHBoxLayout(footer)
-        foot_lay.setContentsMargins(26, 12, 26, 12)
+        foot_lay.setContentsMargins(36, 24, 36, 14)
         foot_lay.setSpacing(10)
         foot_lay.addStretch(1)
 
@@ -19789,7 +20258,7 @@ class SettingsDialog(QDialog):
         inner.setObjectName("codexPageInner")
         inner.setStyleSheet("QWidget#codexPageInner { background: transparent; }")
         lay = QVBoxLayout(inner)
-        lay.setContentsMargins(28, 8, 28, 22)
+        lay.setContentsMargins(36, 6, 36, 44)
         lay.setSpacing(10)
         scroll.setWidget(inner)
         return scroll, lay
@@ -19797,11 +20266,12 @@ class SettingsDialog(QDialog):
     def _switch_page(self, index):
         if 0 <= index < len(self._nav_specs):
             self.pages.setCurrentIndex(index)
-            _, _, title, show_reset = self._nav_specs[index]
+            _, _, _, title, show_reset = self._nav_specs[index]
             self.lbl_page_title.setText(title)
             self.btn_reset_hk.setVisible(show_reset)
-            for idx, (btn, icon_key) in enumerate(self._nav_buttons):
-                btn.setIcon(_create_codex_icon(icon_key, "#005FB8" if idx == index else "#5C5C5C", 16))
+            for idx, (btn, icon_key, _lbl) in enumerate(self._nav_buttons):
+                btn.setChecked(idx == index)
+                btn.setIcon(create_menu_icon(icon_key, "#111827" if idx == index else "#6B7280", 16))
 
     def _all_hotkey_widgets(self):
         widgets = [
@@ -21705,15 +22175,18 @@ class VideoPinWindow(QWidget):
             self._suppress_next_context_menu = False
             event.accept()
             return
-        menu = QMenu(self)
-        menu.setStyleSheet(CODEX_MENU_QSS)
-        act_drawer = menu.addAction("🗄️ 存入抽屉 (Drawer)")
-        act_play = menu.addAction("⏸ 暂停播放 (Space)" if self.is_playing else "▶ 继续播放 (Space)")
-        act_loop = menu.addAction("🔁 循环播放")
-        act_loop.setCheckable(True)
-        act_loop.setChecked(self.loop_enabled)
+        menu = RoundedMenu(self)
+        act_drawer = menu.addAction(create_menu_icon("drawer"), "存入抽屉")
+        act_play = menu.addAction(
+            create_menu_icon("pause" if self.is_playing else "play"),
+            "暂停" if self.is_playing else "播放",
+        )
+        act_loop = menu.addAction(
+            create_menu_icon("loop_on" if self.loop_enabled else "loop"),
+            "循环播放",
+        )
 
-        speed_menu = menu.addMenu("⚡ 播放倍速")
+        speed_menu = menu.addMenu(create_menu_icon("speed"), "倍速")
         speed_menu.setStyleSheet(CODEX_MENU_QSS)
         speed_actions = {}
         for sp in (0.5, 1.0, 1.5, 2.0):
@@ -21723,13 +22196,11 @@ class VideoPinWindow(QWidget):
             speed_actions[sa] = sp
 
         menu.addSeparator()
-        act_share = menu.addAction("📲 扫码传视频 (二维码)")
-        act_copy_file = menu.addAction("📄 复制为视频文件")
-        act_copy_frame = menu.addAction("📸 复制当前帧图片")
-        act_save = menu.addAction("💾 另存视频为...")
-        act_reset = menu.addAction("⚖️ 1:1 原始大小与重置透明度 (1)")
-        menu.addSeparator()
-        act_close = menu.addAction("❌ 关闭视频贴图 (Esc)")
+        act_share = menu.addAction(create_menu_icon("share_phone"), "扫码传视频")
+        act_copy_file = menu.addAction(create_menu_icon("copy_file"), "复制为视频文件")
+        act_copy_frame = menu.addAction(create_menu_icon("copy_image"), "复制当前帧")
+        act_save = menu.addAction(create_menu_icon("save"), "另存为...")
+        act_reset = menu.addAction(create_menu_icon("reset"), "复位")
 
         chosen = menu.exec_(self.mapToGlobal(event.pos()))
         if chosen is None:
@@ -21741,7 +22212,7 @@ class VideoPinWindow(QWidget):
         elif chosen == act_play:
             self.toggle_play()
         elif chosen == act_loop:
-            self.loop_enabled = act_loop.isChecked()
+            self.loop_enabled = not self.loop_enabled
             self._show_hud("循环已开启" if self.loop_enabled else "循环已关闭")
         elif chosen in speed_actions:
             self.set_playback_speed(speed_actions[chosen])
@@ -21753,7 +22224,7 @@ class VideoPinWindow(QWidget):
                 mime = QMimeData()
                 mime.setUrls([QUrl.fromLocalFile(staged)])
                 QApplication.clipboard().setMimeData(mime)
-                self._show_hud("📄 已复制为视频文件")
+                self._show_hud("已复制为视频文件")
         elif chosen == act_copy_frame:
             if not self.pixmap.isNull():
                 QApplication.clipboard().setPixmap(self.pixmap)
@@ -21772,8 +22243,6 @@ class VideoPinWindow(QWidget):
                     QMessageBox.warning(self, "保存失败", f"保存视频失败：{e}")
         elif chosen == act_reset:
             self.reset_transform()
-        elif chosen == act_close:
-            self.close()
 
     def closeEvent(self, event):
         if not self._pin_closed:
@@ -21807,6 +22276,9 @@ class VideoPinWindow(QWidget):
 
 
 class RecordingExportDialog(QDialog):
+    SHADOW_PAD = 12
+    CORNER_RADIUS = 14.0
+
     def __init__(self, info, parent=None, main_app_ref=None):
         super().__init__(parent)
         self.info = info
@@ -21821,6 +22293,7 @@ class RecordingExportDialog(QDialog):
         self._gif_worker = None
         self._mp4_worker = None
         self._dialog_closed = False
+        self._drag_offset = None
         self.cap = None
         self.total_frames = 0
         self.current_frame = 0          # 当前预览显示对应的原视频源帧号
@@ -21845,120 +22318,222 @@ class RecordingExportDialog(QDialog):
         self._demo_preset_active = False
         self._selected_seg_idx = -1
 
-        self.setWindowTitle("屏幕录制 - 导出与美化")
-        self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
-        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
-        self.setMinimumSize(940, 580)
-        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setWindowTitle("录屏编辑 - Capture")
+        self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setMinimumSize(960 + self.SHADOW_PAD * 2, 600 + self.SHADOW_PAD * 2)
 
         self.setStyleSheet(CODEX_DIALOG_BASE_QSS + f"""
+            QDialog {{
+                background: transparent;
+                color: #111827;
+            }}
+            QFrame#agRecShell {{
+                background: transparent;
+                border: none;
+                border-radius: 14px;
+            }}
+            QWidget#recTopBar {{
+                background-color: #FFFFFF;
+                border-bottom: 1px solid #F1F2F4;
+                border-top-left-radius: 13px;
+                border-top-right-radius: 13px;
+            }}
             QWidget#recBody {{
-                background-color: #F3F3F3;
+                background-color: #FFFFFF;
+            }}
+            QWidget#recRightSidebar {{
+                background-color: #F8F9FA;
+                border-left: 1px solid #EBECEF;
             }}
             QLabel#recPreviewStage {{
-                background-color: #EAEAEF;
-                color: #5C5C5C;
-                border: 1px solid #E5E5E5;
-                border-radius: 10px;
+                background-color: #F3F4F6;
+                color: #6B7280;
+                border: 1px solid #E5E7EB;
+                border-radius: 12px;
                 font-size: 13px;
+            }}
+            QLabel#recPill {{
+                background-color: #F3F4F6;
+                color: #4B5563;
+                border: 1px solid #E5E7EB;
+                border-radius: 10px;
+                padding: 2px 9px;
+                font-family: {CODEX_MONO_FAMILY};
+                font-size: 11px;
+                font-weight: 500;
             }}
             QLabel#recTimeLabel {{
                 font-family: {CODEX_MONO_FAMILY};
                 font-size: 11.5px;
-                color: #52525B;
+                color: #4B5563;
             }}
             QLabel#recOptLabel {{
-                font-size: 12px;
-                color: #52525B;
-                font-weight: 400;
+                font-size: 12.5px;
+                color: #374151;
+                font-weight: 500;
                 background: transparent;
             }}
             QLabel#recSectionTitle {{
-                font-size: 12.5px;
+                font-size: 13px;
                 font-weight: 600;
-                color: #1B1B1B;
+                color: #111827;
                 background: transparent;
             }}
             QLabel#recMutedHint {{
                 font-size: 11px;
-                color: #71717A;
+                color: #6B7280;
                 background: transparent;
             }}
             QFrame#recPolishCard {{
                 background-color: #FFFFFF;
-                border: 1px solid #E5E5E5;
+                border: 1px solid #E5E7EB;
+                border-radius: 12px;
+            }}
+            QPushButton#agCloseBtn {{
+                background: transparent;
+                border: none;
                 border-radius: 8px;
+            }}
+            QPushButton#agCloseBtn:hover {{
+                background: #F3F4F6;
+            }}
+            QPushButton#agCloseBtn:pressed {{
+                background: #E5E7EB;
             }}
             QPushButton#recMagicBtn {{
                 background: #FFFFFF;
-                color: #005FB8;
-                border: 1px solid #005FB8;
-                border-radius: 6px;
-                padding: 0 12px;
+                color: #4185F1;
+                border: 1px solid #4185F1;
+                border-radius: 8px;
+                padding: 0 13px;
                 height: 30px;
                 font-size: 12.5px;
                 font-weight: 600;
             }}
             QPushButton#recMagicBtn:hover {{
-                background: #EFF6FC;
+                background: #EFF5FF;
             }}
             QPushButton#recMagicBtn:checked {{
-                background: #005FB8;
+                background: #4185F1;
                 color: #FFFFFF;
-                border: 1px solid #005FB8;
+                border: 1px solid #4185F1;
             }}
             QPushButton#recSmallBtn {{
                 background: #FFFFFF;
-                color: #1B1B1B;
-                border: 1px solid #E5E5E5;
-                border-bottom: 1px solid #C5C5C5;
-                border-radius: 5px;
-                padding: 0 9px;
-                height: 28px;
+                color: #374151;
+                border: 1px solid #E5E7EB;
+                border-radius: 8px;
+                padding: 0 10px;
+                height: 30px;
                 font-size: 12px;
+                font-weight: 500;
             }}
             QPushButton#recSmallBtn:hover {{
-                background: #F6F6F6;
+                background: #F3F4F6;
+                color: #111827;
+            }}
+            QPushButton#recSmallBtn:disabled {{
+                background: #F9FAFB;
+                color: #9CA3AF;
+                border-color: #EBECEF;
             }}
             QPushButton#recPrimaryBlue {{
-                background: #005FB8;
+                background: #4185F1;
                 color: #FFFFFF;
-                border: 1px solid #005FB8;
-                border-bottom: 1px solid #003E73;
-                border-radius: 5px;
-                padding: 0 14px;
+                border: none;
+                border-radius: 8px;
+                padding: 0 16px;
                 height: 34px;
                 font-size: 12.5px;
                 font-weight: 600;
             }}
             QPushButton#recPrimaryBlue:hover {{
-                background: #196FBF;
+                background: #3375E2;
+            }}
+            QPushButton#recPrimaryBlue:pressed {{
+                background: #2664CC;
             }}
             QPushButton#recPrimaryBlue:disabled {{
-                background: #C5C5C5;
-                border-color: #C5C5C5;
+                background: #C5CDD8;
+            }}
+            QPushButton#codexSecondaryBtn {{
+                background: #FFFFFF;
+                color: #374151;
+                border: 1px solid #E5E7EB;
+                border-radius: 8px;
+                padding: 0 13px;
+                font-size: 12.5px;
+                font-weight: 500;
+            }}
+            QPushButton#codexSecondaryBtn:hover {{
+                background: #F3F4F6;
+                color: #111827;
+            }}
+            QComboBox {{
+                background: #FFFFFF;
+                border: 1px solid #E5E7EB;
+                border-radius: 8px;
+                padding: 3px 24px 3px 10px;
+                font-size: 12px;
+                color: #111827;
+                min-height: 24px;
+            }}
+            QComboBox:hover {{
+                background: #F9FAFB;
+                border-color: #CBD5E1;
+            }}
+            QComboBox:focus {{
+                border: 1.5px solid #4185F1;
+            }}
+            QComboBox::drop-down {{
+                border: none;
+                width: 24px;
+                background: transparent;
             }}
             QProgressBar#recExportBar {{
-                border: 1px solid #E5E5E5;
-                border-radius: 5px;
-                background: #FFFFFF;
+                border: 1px solid #E5E7EB;
+                border-radius: 8px;
+                background: #F3F4F6;
                 text-align: center;
                 font-size: 11px;
-                color: #1B1B1B;
-                height: 20px;
+                color: #111827;
+                height: 22px;
             }}
             QProgressBar#recExportBar::chunk {{
-                background-color: #005FB8;
-                border-radius: 4px;
+                background-color: #4185F1;
+                border-radius: 7px;
             }}
             QScrollArea#recInspectorScroll {{
                 background: transparent;
                 border: none;
             }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 6px;
+                margin: 4px 2px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: #D4D4D8;
+                min-height: 24px;
+                border-radius: 3px;
+            }}
+            QScrollBar::handle:vertical:hover {{
+                background: #A1A1AA;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
         """)
 
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)
+        outer_lay = QVBoxLayout(self)
+        outer_lay.setContentsMargins(self.SHADOW_PAD, self.SHADOW_PAD, self.SHADOW_PAD, self.SHADOW_PAD)
+        outer_lay.setSpacing(0)
+
+        shell = QFrame()
+        shell.setObjectName("agRecShell")
+        main_layout = QVBoxLayout(shell)
+        main_layout.setContentsMargins(1, 1, 1, 1)
         main_layout.setSpacing(0)
 
         sec = int(info.get('duration', 0))
@@ -21969,63 +22544,70 @@ class RecordingExportDialog(QDialog):
         else:
             size_str = f"{file_size_bytes / 1024:.1f} KB"
 
-        # 1. 顶部摘要栏 + 一键演示美化开关
+        # 1. 顶部 Antigravity 无边框摘要栏 + 一键演示美化 + 右上角 × 关闭
         top_w = QWidget()
-        top_w.setObjectName("codexTopBar")
-        top_lay = QVBoxLayout(top_w)
-        top_lay.setContentsMargins(18, 12, 18, 10)
-        top_lay.setSpacing(7)
+        top_w.setObjectName("recTopBar")
+        top_lay = QHBoxLayout(top_w)
+        top_lay.setContentsMargins(18, 12, 14, 12)
+        top_lay.setSpacing(10)
 
-        head_row = QHBoxLayout()
-        head_row.setSpacing(10)
         ico = QLabel()
-        ico.setPixmap(VectorIconFactory.create_pixmap("record", QColor("#0D0D0D")).scaled(16, 16, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        ico.setFixedSize(18, 18)
-        head_row.addWidget(ico)
+        ico.setPixmap(_load_capture_brand_pixmap(22))
+        ico.setFixedSize(22, 22)
+        top_lay.addWidget(ico)
 
-        title = QLabel("屏幕录制完成")
-        title.setObjectName("codexTitle")
-        head_row.addWidget(title)
-        head_row.addStretch()
+        title = QLabel("录屏编辑")
+        title.setStyleSheet("font-size: 15px; font-weight: 600; color: #111827; background: transparent;")
+        top_lay.addWidget(title)
 
-        self.btn_magic_polish = QPushButton("✨ 一键演示美化")
-        self.btn_magic_polish.setObjectName("recMagicBtn")
-        self.btn_magic_polish.setCheckable(True)
-        self.btn_magic_polish.setCursor(Qt.PointingHandCursor)
-        self.btn_magic_polish.clicked.connect(self._toggle_demo_preset)
-        head_row.addWidget(self.btn_magic_polish)
-
-        pills_row = QHBoxLayout()
-        pills_row.setSpacing(8)
         click_cnt = len(self.mouse_track.get("clicks") or [])
         pill_texts = [
-            f"时长 {dur_str}",
+            f"{dur_str}",
             f"{info.get('width', 0)} × {info.get('height', 0)}",
-            f"{info.get('frame_count', 0)} 帧 · {int(self.fps)} fps",
-            f"画质：{info.get('quality_name', '原画')}",
+            f"{int(self.fps)} fps",
             size_str,
         ]
         if click_cnt > 0:
-            pill_texts.append(f"记录 {click_cnt} 次点击")
+            pill_texts.append(f"{click_cnt} 次点击")
         for text in pill_texts:
             pill = QLabel(text)
-            pill.setObjectName("codexPill")
-            pills_row.addWidget(pill)
-        pills_row.addStretch()
+            pill.setObjectName("recPill")
+            top_lay.addWidget(pill)
 
-        top_lay.addLayout(head_row)
-        top_lay.addLayout(pills_row)
+        top_lay.addStretch()
+
+        self.btn_magic_polish = QPushButton("一键演示美化")
+        self.btn_magic_polish.setObjectName("recMagicBtn")
+        self.btn_magic_polish.setCheckable(True)
+        self.btn_magic_polish.setCursor(Qt.PointingHandCursor)
+        self.btn_magic_polish.setIcon(create_menu_icon("sparkle", "#4185F1", 14))
+        self.btn_magic_polish.setIconSize(QSize(14, 14))
+        self.btn_magic_polish.clicked.connect(self._toggle_demo_preset)
+        top_lay.addWidget(self.btn_magic_polish)
+
+        self.btn_close = QPushButton()
+        self.btn_close.setObjectName("agCloseBtn")
+        self.btn_close.setFixedSize(30, 30)
+        self.btn_close.setCursor(Qt.PointingHandCursor)
+        self.btn_close.setIcon(create_menu_icon("close", "#6B7280", 15))
+        self.btn_close.setIconSize(QSize(15, 15))
+        self.btn_close.clicked.connect(self.close)
+        top_lay.addWidget(self.btn_close)
+
         main_layout.addWidget(top_w)
 
-        # 2. 主体双栏区：左预览+裁剪时间轴 | 右美化参数栏
+        # 2. 主体双栏区：左纯白预览+剪映时间轴 | 右 #F8F9FA 浅灰侧栏美化卡片
         body_w = QWidget()
         body_w.setObjectName("recBody")
         body_row = QHBoxLayout(body_w)
-        body_row.setContentsMargins(16, 14, 16, 12)
-        body_row.setSpacing(14)
+        body_row.setContentsMargins(0, 0, 0, 0)
+        body_row.setSpacing(0)
 
         # 左侧预览与时间轴列
-        left_col = QVBoxLayout()
+        left_wrap = QWidget()
+        left_wrap.setStyleSheet("background: #FFFFFF;")
+        left_col = QVBoxLayout(left_wrap)
+        left_col.setContentsMargins(18, 14, 18, 14)
         left_col.setSpacing(10)
 
         self.preview_label = QLabel()
@@ -22034,7 +22616,7 @@ class RecordingExportDialog(QDialog):
         self.preview_label.setMinimumSize(420, 260)
         left_col.addWidget(self.preview_label, 1)
 
-        # 剪映式多片段时间轴（可拖动竖线分割、拖边缘自由调长短、拖片段前后移动、删除片段）
+        # 剪映式多片段时间轴
         self.timeline = TrimTimelineBar()
         self.timeline.seek_requested.connect(self._on_timeline_seek)
         self.timeline.preview_src_frame_requested.connect(self._on_preview_src_frame)
@@ -22047,59 +22629,67 @@ class RecordingExportDialog(QDialog):
         self.timeline.segment_timing_changed.connect(self._on_timeline_segment_timing_changed)
         left_col.addWidget(self.timeline)
 
-        # 播放 + 剪映式片段剪辑条
+        # 播放 + 剪映式片段剪辑条（极简矢量图标）
         ctrl_layout = QHBoxLayout()
         ctrl_layout.setSpacing(6)
 
-        self.btn_play = QPushButton("▶ 播放")
+        self.btn_play = QPushButton("播放")
         self.btn_play.setObjectName("recSmallBtn")
-        self.btn_play.setFixedWidth(72)
+        self.btn_play.setIcon(create_menu_icon("play", "#374151", 13))
+        self.btn_play.setIconSize(QSize(13, 13))
         self.btn_play.setCursor(Qt.PointingHandCursor)
         self.btn_play.clicked.connect(self.toggle_play)
         ctrl_layout.addWidget(self.btn_play)
 
-        self.btn_split_clip = QPushButton("✂ 分割")
+        self.btn_split_clip = QPushButton("分割")
         self.btn_split_clip.setObjectName("recSmallBtn")
+        self.btn_split_clip.setIcon(create_menu_icon("split", "#374151", 13))
+        self.btn_split_clip.setIconSize(QSize(13, 13))
         self.btn_split_clip.setCursor(Qt.PointingHandCursor)
-        self.btn_split_clip.setToolTip("在竖线位置将当前片段切分为两段（快捷键 S 或 Ctrl+B）")
+        self.btn_split_clip.setToolTip("在竖线位置切分片段")
         self.btn_split_clip.clicked.connect(self._split_clip_at_playhead)
         ctrl_layout.addWidget(self.btn_split_clip)
 
         self.btn_delete_clip = QPushButton("删除片段")
         self.btn_delete_clip.setObjectName("recSmallBtn")
+        self.btn_delete_clip.setIcon(create_menu_icon("trash", "#374151", 13))
+        self.btn_delete_clip.setIconSize(QSize(13, 13))
         self.btn_delete_clip.setCursor(Qt.PointingHandCursor)
-        self.btn_delete_clip.setToolTip("删除当前选中的片段（快捷键 Delete，至少保留 1 段）")
         self.btn_delete_clip.clicked.connect(self._delete_selected_clip)
         ctrl_layout.addWidget(self.btn_delete_clip)
 
-        self.btn_move_clip_l = QPushButton("←")
+        self.btn_move_clip_l = QPushButton()
         self.btn_move_clip_l.setObjectName("recSmallBtn")
-        self.btn_move_clip_l.setFixedWidth(30)
+        self.btn_move_clip_l.setFixedWidth(32)
+        self.btn_move_clip_l.setIcon(create_menu_icon("move_left", "#374151", 13))
+        self.btn_move_clip_l.setIconSize(QSize(13, 13))
+        self.btn_move_clip_l.setToolTip("前移片段")
         self.btn_move_clip_l.setCursor(Qt.PointingHandCursor)
-        self.btn_move_clip_l.setToolTip("将选中片段向前移动（也可直接在轨道上拖动片段换位）")
         self.btn_move_clip_l.clicked.connect(lambda: self._move_selected_clip(-1))
         ctrl_layout.addWidget(self.btn_move_clip_l)
 
-        self.btn_move_clip_r = QPushButton("→")
+        self.btn_move_clip_r = QPushButton()
         self.btn_move_clip_r.setObjectName("recSmallBtn")
-        self.btn_move_clip_r.setFixedWidth(30)
+        self.btn_move_clip_r.setFixedWidth(32)
+        self.btn_move_clip_r.setIcon(create_menu_icon("move_right", "#374151", 13))
+        self.btn_move_clip_r.setIconSize(QSize(13, 13))
+        self.btn_move_clip_r.setToolTip("后移片段")
         self.btn_move_clip_r.setCursor(Qt.PointingHandCursor)
-        self.btn_move_clip_r.setToolTip("将选中片段向后移动（也可直接在轨道上拖动片段换位）")
         self.btn_move_clip_r.clicked.connect(lambda: self._move_selected_clip(1))
         ctrl_layout.addWidget(self.btn_move_clip_r)
 
         self.btn_undo_clip = QPushButton("撤销")
         self.btn_undo_clip.setObjectName("recSmallBtn")
         self.btn_undo_clip.setCursor(Qt.PointingHandCursor)
-        self.btn_undo_clip.setToolTip("撤销上一次片段分割/调长短/移动/删除（Ctrl+Z）")
         self.btn_undo_clip.setEnabled(False)
         self.btn_undo_clip.clicked.connect(self._undo_clip_edit)
         ctrl_layout.addWidget(self.btn_undo_clip)
 
         self.btn_reset_trim = QPushButton("重置")
         self.btn_reset_trim.setObjectName("recSmallBtn")
+        self.btn_reset_trim.setIcon(create_menu_icon("reset", "#374151", 13))
+        self.btn_reset_trim.setIconSize(QSize(13, 13))
         self.btn_reset_trim.setCursor(Qt.PointingHandCursor)
-        self.btn_reset_trim.setToolTip("恢复为未剪辑的原始完整视频")
         self.btn_reset_trim.clicked.connect(self._reset_clips)
         ctrl_layout.addWidget(self.btn_reset_trim)
 
@@ -22110,28 +22700,36 @@ class RecordingExportDialog(QDialog):
         ctrl_layout.addWidget(self.time_lbl)
         left_col.addLayout(ctrl_layout)
 
-        body_row.addLayout(left_col, 1)
+        body_row.addWidget(left_wrap, 1)
 
-        # 右侧演示美化控制面板
+        # 右侧 Antigravity 浅灰侧栏美化控制面板
+        right_sidebar = QWidget()
+        right_sidebar.setObjectName("recRightSidebar")
+        right_sidebar.setFixedWidth(316)
+        rs_lay = QVBoxLayout(right_sidebar)
+        rs_lay.setContentsMargins(12, 12, 8, 0)
+        rs_lay.setSpacing(0)
+
         inspector_scroll = QScrollArea()
         inspector_scroll.setObjectName("recInspectorScroll")
         inspector_scroll.setWidgetResizable(True)
         inspector_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        inspector_scroll.setFixedWidth(298)
+        inspector_scroll.viewport().setObjectName("recInspViewport")
+        inspector_scroll.viewport().setStyleSheet("QWidget#recInspViewport { background: transparent; }")
 
         inspector_host = QWidget()
         inspector_host.setObjectName("recInspectorHost")
         inspector_host.setStyleSheet("QWidget#recInspectorHost { background: transparent; }")
         insp_lay = QVBoxLayout(inspector_host)
-        insp_lay.setContentsMargins(0, 0, 4, 0)
-        insp_lay.setSpacing(8)
+        insp_lay.setContentsMargins(0, 0, 4, 36)
+        insp_lay.setSpacing(10)
 
-        # Card 1: 外观包装（背景、比例、边距、圆角、投影）
+        # Card 1: 外观包装
         card_look = QFrame()
         card_look.setObjectName("recPolishCard")
         look_lay = QVBoxLayout(card_look)
-        look_lay.setContentsMargins(12, 8, 12, 8)
-        look_lay.setSpacing(6)
+        look_lay.setContentsMargins(14, 10, 14, 12)
+        look_lay.setSpacing(8)
         lbl_look = QLabel("外观包装")
         lbl_look.setObjectName("recSectionTitle")
         look_lay.addWidget(lbl_look)
@@ -22165,7 +22763,7 @@ class RecordingExportDialog(QDialog):
         l_pad = QLabel("边距")
         l_pad.setObjectName("recOptLabel")
         row_pad.addWidget(l_pad)
-        self.slider_padding = CodexSlider(Qt.Horizontal)
+        self.slider_padding = CodexSlider(Qt.Horizontal, value_formatter=lambda v: f"{v}%")
         self.slider_padding.setRange(0, 18)
         self.slider_padding.setValue(8)
         self.slider_padding.valueChanged.connect(self._on_polish_option_changed)
@@ -22182,7 +22780,7 @@ class RecordingExportDialog(QDialog):
         l_rad = QLabel("圆角")
         l_rad.setObjectName("recOptLabel")
         row_rad.addWidget(l_rad)
-        self.slider_radius = CodexSlider(Qt.Horizontal)
+        self.slider_radius = CodexSlider(Qt.Horizontal, value_formatter=lambda v: f"{v}px")
         self.slider_radius.setRange(0, 32)
         self.slider_radius.setValue(16)
         self.slider_radius.valueChanged.connect(self._on_polish_option_changed)
@@ -22396,15 +22994,16 @@ class RecordingExportDialog(QDialog):
         insp_lay.addWidget(card_out)
         insp_lay.addStretch(1)
         inspector_scroll.setWidget(inspector_host)
-        body_row.addWidget(inspector_scroll)
+        rs_lay.addWidget(inspector_scroll, 1)
+        body_row.addWidget(right_sidebar)
 
         main_layout.addWidget(body_w, 1)
 
-        # 3. 底部操作栏
-        bottom_w = QWidget()
+        # 3. 底部柔和向上渐变阴影操作栏
+        bottom_w = _AgSoftFooterBar(round_left=True, round_right=True)
         bottom_w.setObjectName("codexBottomBar")
         btn_bar = QHBoxLayout(bottom_w)
-        btn_bar.setContentsMargins(16, 10, 16, 10)
+        btn_bar.setContentsMargins(18, 22, 10, 12)
         btn_bar.setSpacing(8)
 
         self.btn_save_mp4 = QPushButton("保存 MP4")
@@ -22457,14 +23056,12 @@ class RecordingExportDialog(QDialog):
 
         btn_bar.addStretch()
 
-        self.btn_close = QPushButton("关闭")
-        self.btn_close.setObjectName("codexSecondaryBtn")
-        self.btn_close.setFixedHeight(34)
-        self.btn_close.setCursor(Qt.PointingHandCursor)
-        self.btn_close.clicked.connect(self.close)
-        btn_bar.addWidget(self.btn_close)
+        rec_grip = QSizeGrip(bottom_w)
+        rec_grip.setFixedSize(14, 14)
+        btn_bar.addWidget(rec_grip, 0, Qt.AlignRight | Qt.AlignBottom)
 
         main_layout.addWidget(bottom_w)
+        outer_lay.addWidget(shell, 1)
 
         # 初始化播放定时器
         self.play_timer = QTimer(self)
@@ -22475,6 +23072,35 @@ class RecordingExportDialog(QDialog):
         self._load_video()
         self._sync_bg_controls_enabled()
 
+    def paintEvent(self, event):
+        _paint_ag_frameless_shell(self, self.SHADOW_PAD, self.CORNER_RADIUS)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            child = self.childAt(event.pos())
+            if child is None or (
+                child is not self.timeline
+                and not isinstance(child, (QPushButton, QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QSlider, QAbstractButton, QSizeGrip))
+            ):
+                self._drag_offset = event.globalPos() - self.frameGeometry().topLeft()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and (event.buttons() & Qt.LeftButton):
+            self.move(event.globalPos() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._drag_offset is not None:
+            self._drag_offset = None
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
     def _sync_play_timer_interval(self):
         # 16ms 高刷步进，内部按 perf_counter 墙钟精准对齐真实倍速，杜绝预览慢放或卡顿
         self.play_timer.setInterval(16)
@@ -22482,9 +23108,9 @@ class RecordingExportDialog(QDialog):
     def _apply_initial_dialog_size(self):
         screen = QApplication.primaryScreen()
         avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
-        w = min(1100, int(avail.width() * 0.88))
-        h = min(760, int(avail.height() * 0.90))
-        self.resize(max(960, w), max(620, h))
+        w = min(1140, int(avail.width() * 0.88))
+        h = min(780, int(avail.height() * 0.90))
+        self.resize(max(980, w), max(640, h))
 
     def _sync_bg_controls_enabled(self):
         has_bg = (self.polish_cfg.bg_preset != "none")
@@ -22668,7 +23294,8 @@ class RecordingExportDialog(QDialog):
                 self.sw_auto_zoom.setChecked(has_segs or has_clicks)
                 self.sw_click_ripple.setChecked(has_clicks)
                 self.sw_show_cursor.setChecked(has_samples)
-                self.btn_magic_polish.setText("✨ 已开启演示美化")
+                self.btn_magic_polish.setText("已开启演示美化")
+                self.btn_magic_polish.setIcon(create_menu_icon("sparkle", "#FFFFFF", 14))
             else:
                 idx = self.combo_bg.findData("none")
                 if idx >= 0:
@@ -22677,7 +23304,8 @@ class RecordingExportDialog(QDialog):
                 self.sw_auto_zoom.setChecked(False)
                 self.sw_click_ripple.setChecked(False)
                 self.sw_show_cursor.setChecked(False)
-                self.btn_magic_polish.setText("✨ 一键演示美化")
+                self.btn_magic_polish.setText("一键演示美化")
+                self.btn_magic_polish.setIcon(create_menu_icon("sparkle", "#4185F1", 14))
         finally:
             for w in widgets:
                 w.blockSignals(False)
@@ -22730,7 +23358,8 @@ class RecordingExportDialog(QDialog):
         )
         self.btn_magic_polish.blockSignals(True)
         self.btn_magic_polish.setChecked(any_visual)
-        self.btn_magic_polish.setText("✨ 已开启演示美化" if any_visual else "✨ 一键演示美化")
+        self.btn_magic_polish.setText("已开启演示美化" if any_visual else "一键演示美化")
+        self.btn_magic_polish.setIcon(create_menu_icon("sparkle", "#FFFFFF" if any_visual else "#4185F1", 14))
         self.btn_magic_polish.blockSignals(False)
 
     def _sync_timeline_markers(self):
@@ -22917,21 +23546,15 @@ class RecordingExportDialog(QDialog):
             return
         self._selected_clip_idx = clip_idx
         self._sync_clip_buttons()
-        menu = QMenu(self)
-        menu.setStyleSheet(
-            "QMenu { background: #FFFFFF; color: #1B1B1B; border: 1px solid #E5E5E5; border-radius: 6px; padding: 4px; }"
-            "QMenu::item { padding: 5px 14px; border-radius: 4px; }"
-            "QMenu::item:selected { background: #EFF6FC; color: #005FB8; }"
-            "QMenu::item:disabled { color: #A1A1AA; }"
-        )
-        act_split = menu.addAction("✂ 在竖线处分割 (S)")
+        menu = RoundedMenu(self)
+        act_split = menu.addAction(create_menu_icon("split"), "在此处分割")
         menu.addSeparator()
-        act_left = menu.addAction("← 向前移动")
+        act_left = menu.addAction(create_menu_icon("move_left"), "前移")
         act_left.setEnabled(clip_idx > 0)
-        act_right = menu.addAction("→ 向后移动")
+        act_right = menu.addAction(create_menu_icon("move_right"), "后移")
         act_right.setEnabled(clip_idx < len(self.polish_cfg.clips) - 1)
         menu.addSeparator()
-        act_del = menu.addAction("删除此片段 (Del)")
+        act_del = menu.addAction(create_menu_icon("trash"), "删除片段")
         act_del.setEnabled(len(self.polish_cfg.clips) > 1)
         chosen = menu.exec_(global_pos)
         if chosen == act_split:
@@ -23089,7 +23712,8 @@ class RecordingExportDialog(QDialog):
         if self.is_playing:
             self.is_playing = False
             self.play_timer.stop()
-            self.btn_play.setText("▶ 播放")
+            self.btn_play.setText("播放")
+            self.btn_play.setIcon(create_menu_icon("play", "#374151", 13))
             self._render_current_frame()
         else:
             total_out = self.polish_cfg.timeline_length(self.total_frames)
@@ -23101,7 +23725,8 @@ class RecordingExportDialog(QDialog):
             self._play_anchor_mono = time.perf_counter()
             self._play_anchor_pos = self.current_timeline_pos
             self.play_timer.start()
-            self.btn_play.setText("⏸ 暂停")
+            self.btn_play.setText("暂停")
+            self.btn_play.setIcon(create_menu_icon("pause", "#374151", 13))
 
     def _on_play_step(self):
         total_out = self.polish_cfg.timeline_length(self.total_frames)
@@ -25749,7 +26374,7 @@ class ScreenshotTool(_CanvasEditingMixin, QWidget):
             on_select_all=self._select_all_text,
             on_clear=self._clear_text_selection,
             on_copy_exit=lambda: self.hide_app(keep_history=False) if self._copy_selected_text() else None,
-            extra_exit_action=("🚪 退出截图", lambda: self.hide_app(keep_history=False)),
+            extra_exit_action=("退出截图", lambda: self.hide_app(keep_history=False), "close"),
         )
         if chosen is None and self.isVisible():
             self._update_text_action_bar()
@@ -28201,148 +28826,64 @@ class AppTrayIcon(QSystemTrayIcon):
             painter.end()
             self.setIcon(QIcon(pixmap))
         
-        self.setToolTip(f"Capture v{APP_VERSION} (F1 截图 | F2 识图翻译 | F4 录屏 | F3 贴图)")
+        self.setToolTip(f"Capture v{APP_VERSION}")
         
         menu = FrostedTrayMenu()
         self._tray_menu = menu
-        snip_action = QAction("✂ 开始截图", menu)
-        snip_action.triggered.connect(self.main_app.activate_capture)
-        menu.addAction(snip_action)
-        self._snip_action = snip_action
-        ocr_action = QAction("🔤 识图翻译", menu)
-        ocr_action.triggered.connect(self.main_app.activate_ocr)
-        menu.addAction(ocr_action)
-        self._ocr_action = ocr_action
-        rec_action = QAction("🎥 屏幕录制", menu)
-        rec_action.triggered.connect(self.main_app.activate_recording)
-        menu.addAction(rec_action)
-        self._rec_action = rec_action
-        pin_action = QAction("📌 贴图置顶", menu)
-        pin_action.triggered.connect(self.main_app.hotkey_pin)
-        menu.addAction(pin_action)
-        self._pin_action = pin_action
-        paste_pin_action = QAction("📋 剪贴板图片贴图", menu)
-        paste_pin_action.triggered.connect(self.main_app.paste_clipboard_as_pin)
-        menu.addAction(paste_pin_action)
-        self._paste_pin_action = paste_pin_action
-        toggle_pins_action = QAction("👁️ 隐藏/恢复贴图与抽屉", menu)
-        toggle_pins_action.triggered.connect(self.main_app.toggle_all_pins_visibility)
-        menu.addAction(toggle_pins_action)
-        self._toggle_pins_action = toggle_pins_action
-        restore_ct_action = QAction("🖱️ 恢复贴图点击", menu)
+        menu.aboutToShow.connect(self._refresh_menu_labels)
+
+        restore_ct_action = QAction(create_menu_icon("click_through"), "恢复贴图点击", menu)
         restore_ct_action.triggered.connect(self.main_app.restore_all_click_through)
         menu.addAction(restore_ct_action)
         self._restore_ct_action = restore_ct_action
-        pin_border_action = QAction("🖼️ 贴图边框", menu)
+
+        pin_border_action = QAction(create_menu_icon("border"), "贴图边框", menu)
         pin_border_action.triggered.connect(self.main_app.toggle_pin_border)
         menu.addAction(pin_border_action)
         self._pin_border_action = pin_border_action
-        menu.aboutToShow.connect(self._refresh_menu_labels)
-        drawer_action = QAction("🗄️ 贴图抽屉", menu)
-        drawer_action.triggered.connect(self.main_app.toggle_drawer)
-        menu.addAction(drawer_action)
-        self._drawer_action = drawer_action
-        text_drawer_action = QAction("📝 文本抽屉", menu)
-        text_drawer_action.triggered.connect(self.main_app.toggle_text_drawer)
-        menu.addAction(text_drawer_action)
-        self._text_drawer_action = text_drawer_action
-        menu.addSeparator()
-        win_pin_action = QAction("📌 窗口置顶 (DeskPin)", menu)
+
+        win_pin_action = QAction(create_menu_icon("window_pin"), "窗口置顶", menu)
         win_pin_action.triggered.connect(self.main_app.activate_window_pin)
         menu.addAction(win_pin_action)
         self._win_pin_action = win_pin_action
-        scroll_action = QAction("📜 滚动截图 (Scroll)", menu)
-        scroll_action.triggered.connect(self.main_app.activate_scroll_capture)
-        menu.addAction(scroll_action)
-        self._scroll_action = scroll_action
-        menu.addSeparator()
-        history_action = QAction("📜 截图历史 (History)", menu)
+
+        history_action = QAction(create_menu_icon("history"), "截图历史", menu)
         history_action.triggered.connect(self.main_app.show_history_dialog)
         menu.addAction(history_action)
         self._history_action = history_action
-        update_action = QAction("🔄 检查更新", menu)
+
+        menu.addSeparator()
+        update_action = QAction(create_menu_icon("update"), "检查更新", menu)
         update_action.triggered.connect(lambda: self.main_app.check_for_updates(manual=True))
         menu.addAction(update_action)
-        autostart_action = QAction("🚀 开机自启动", menu)
-        autostart_action.triggered.connect(self.toggle_autostart)
-        menu.addAction(autostart_action)
-        self._autostart_action = autostart_action
-        settings_action = QAction("⚙ 系统设置 (Settings)", menu)
+
+        settings_action = QAction(create_menu_icon("settings"), "系统设置", menu)
         settings_action.triggered.connect(self.main_app.show_settings_dialog)
         menu.addAction(settings_action)
         self._settings_action = settings_action
-        menu.addSeparator() 
-        quit_action = QAction("❌ 退出程序", menu)
+
+        menu.addSeparator()
+        quit_action = QAction(create_menu_icon("close"), "退出", menu)
         quit_action.triggered.connect(self.quit_app)
         menu.addAction(quit_action)
-        
+
         self._refresh_menu_labels()
         self.setContextMenu(menu)
         self.activated.connect(self.on_tray_activated)
 
     def _refresh_menu_labels(self):
         try:
-            s = load_settings()
-            def _hk(key, default=""):
-                return normalize_hotkey_str(s.get(key, default))
-            def _with_hk(base, hk):
-                return f"{base} ({hk})" if hk else base
-
-            hk_snip = _hk("hotkey_snip", "F1") or "F1"
-            hk_ocr = _hk("hotkey_ocr", "F2") or "F2"
-            hk_pin = _hk("hotkey_pin", "F3") or "F3"
-            hk_rec = _hk("hotkey_record", "F4") or "F4"
-            hk_drawer = _hk("hotkey_drawer", "Ctrl+1")
-            hk_text_drawer = _hk("hotkey_text_drawer", "Ctrl+2")
-            hk_boss = _hk("hotkey_toggle_pins", "")
-            hk_paste_pin = _hk("hotkey_paste_pin", "")
-            hk_ct = _hk("hotkey_restore_click_through", "")
-            hk_border = _hk("hotkey_pin_border", "")
-            hk_win_pin = _hk("hotkey_window_pin", "")
-            hk_scroll = _hk("hotkey_scroll", "")
-            hk_history = _hk("hotkey_history", "")
-            hk_settings = _hk("hotkey_settings", "")
-
-            self.setToolTip(f"Capture v{APP_VERSION} ({hk_snip} 截图 | {hk_ocr} 识图翻译 | {hk_rec} 录屏 | {hk_pin} 贴图)")
-
-            for act, base, hk in (
-                (getattr(self, "_snip_action", None), "✂ 开始截图", hk_snip),
-                (getattr(self, "_ocr_action", None), "🔤 识图翻译", hk_ocr),
-                (getattr(self, "_rec_action", None), "🎥 屏幕录制", hk_rec),
-                (getattr(self, "_pin_action", None), "📌 贴图置顶", hk_pin),
-                (getattr(self, "_paste_pin_action", None), "📋 剪贴板图片贴图", hk_paste_pin),
-                (getattr(self, "_drawer_action", None), "🗄️ 贴图抽屉", hk_drawer),
-                (getattr(self, "_text_drawer_action", None), "📝 文本抽屉", hk_text_drawer),
-                (getattr(self, "_win_pin_action", None), "📌 窗口置顶 (DeskPin)", hk_win_pin),
-                (getattr(self, "_scroll_action", None), "📜 滚动截图 (Scroll)", hk_scroll),
-                (getattr(self, "_history_action", None), "📜 截图历史 (History)", hk_history),
-                (getattr(self, "_settings_action", None), "⚙ 系统设置 (Settings)", hk_settings),
-            ):
-                if act is not None:
-                    act.setText(_with_hk(base, hk))
-
-            if getattr(self, "_toggle_pins_action", None) is not None:
-                hidden = bool(getattr(self.main_app, "_pins_boss_hidden", False))
-                base_boss = "👁️ 恢复全部贴图与抽屉" if hidden else "👁️ 隐藏全部贴图与抽屉"
-                self._toggle_pins_action.setText(_with_hk(base_boss, hk_boss))
+            self.setToolTip(f"Capture v{APP_VERSION}")
             if getattr(self, "_restore_ct_action", None) is not None:
                 ct_count = sum(
                     1 for pw in getattr(self.main_app, "pinned_windows", [])
                     if pw is not None and getattr(pw, "_click_through", False)
                 )
-                suffix = f" · {hk_ct}" if hk_ct else ""
-                if ct_count > 0:
-                    self._restore_ct_action.setText(f"🖱️ 解除鼠标穿透 ({ct_count} 张穿透中{suffix})")
-                else:
-                    self._restore_ct_action.setText(f"🖱️ 恢复贴图点击 (无穿透{suffix})")
+                self._restore_ct_action.setText(f"解除鼠标穿透 ({ct_count})" if ct_count > 0 else "恢复贴图点击")
             if getattr(self, "_pin_border_action", None) is not None:
                 border_on = bool(getattr(self.main_app, "pin_border_enabled", False))
-                state_txt = "已开启" if border_on else "未开启"
-                hk_suffix = f" · {hk_border}" if hk_border else ""
-                self._pin_border_action.setText(f"🖼️ 贴图边框 ({state_txt}{hk_suffix})")
-            if getattr(self, "_autostart_action", None) is not None:
-                enabled = is_autostart_enabled()
-                self._autostart_action.setText("✅ 开机自启动 (已开启)" if enabled else "🚀 开机自启动 (未开启)")
+                self._pin_border_action.setIcon(create_menu_icon("border_on" if border_on else "border"))
+                self._pin_border_action.setText("贴图边框")
         except Exception as e:
             logging.debug("刷新托盘菜单文案失败: %s", e)
 

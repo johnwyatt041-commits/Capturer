@@ -42,6 +42,7 @@ from PyQt5.QtWidgets import (
     QToolButton, QColorDialog, QComboBox, QCheckBox, QFileDialog,
     QFrame, QGridLayout, QScrollArea, QWidgetAction,
 )
+from frosted_ui import RoundedMenu, create_menu_icon, MODERN_MENU_QSS
 
 # ==========================================
 # Win32 常量（置顶自愈）
@@ -1064,15 +1065,7 @@ class TextItemEditorDialog(QDialog):
         self.btn_strike.blockSignals(False)
 
     def _open_emoji_menu(self):
-        menu = QMenu(self)
-        menu.setStyleSheet("""
-            QMenu {
-                background: #FFFFFF;
-                border: 1px solid #E4E4E7;
-                border-radius: 10px;
-                padding: 6px;
-            }
-        """)
+        menu = RoundedMenu(self)
         panel = QWidget()
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(6, 4, 6, 6)
@@ -1374,10 +1367,10 @@ class TextDrawerWindow(QWidget):
             up = cv2.resize(blurred, (w, h), interpolation=cv2.INTER_CUBIC)
 
             frost_tint = np.empty_like(up, dtype=np.uint8)
-            frost_tint[:, :, 0] = 236
-            frost_tint[:, :, 1] = 241
-            frost_tint[:, :, 2] = 249
-            blended = cv2.addWeighted(up, 0.62, frost_tint, 0.38, 0)
+            frost_tint[:, :, 0] = 248
+            frost_tint[:, :, 1] = 250
+            frost_tint[:, :, 2] = 252
+            blended = cv2.addWeighted(up, 0.66, frost_tint, 0.34, 0)
 
             out_qimg = QImage(blended.data, w, h, w * 3, QImage.Format_RGB888).copy()
             self._frosted_bg_pixmap = QPixmap.fromImage(out_qimg)
@@ -2643,52 +2636,31 @@ class TextDrawerWindow(QWidget):
                     target_idx = i
                     break
 
-        menu = QMenu(self)
-        menu.setStyleSheet("""
-            QMenu {
-                background-color: #FFFFFF;
-                border: 1px solid #E4E4E7;
-                border-radius: 10px;
-                padding: 5px;
-                font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
-                font-size: 12.5px;
-                color: #18181B;
-            }
-            QMenu::item {
-                padding: 6px 14px;
-                border-radius: 6px;
-            }
-            QMenu::item:selected {
-                background-color: #F4F4F5;
-                color: #09090B;
-            }
-            QMenu::separator {
-                height: 1px;
-                background: #ECECEF;
-                margin: 4px 8px;
-            }
-        """)
+        menu = RoundedMenu(self)
 
         act_edit = act_copy = act_copy_plain = act_qr = act_pin = act_del = None
         if target_idx is not None and 0 <= target_idx < len(self.items):
             it = self.items[target_idx]
-            act_edit = menu.addAction("✏️ 编辑内容")
-            act_copy = menu.addAction("📋 复制（保留格式）" if it.is_rich else "📋 复制内容")
+            act_edit = menu.addAction(create_menu_icon("edit"), "编辑")
+            act_copy = menu.addAction(create_menu_icon("copy_text"), "复制（保留格式）" if it.is_rich else "复制")
             if it.is_rich:
-                act_copy_plain = menu.addAction("📄 仅复制纯文本")
-            act_qr = menu.addAction("🔲 生成二维码")
-            act_pin = menu.addAction("📌 取消置顶" if it.pinned else "📌 置顶到最前")
-            act_del = menu.addAction("🗑️ 删除此条")
+                act_copy_plain = menu.addAction(create_menu_icon("copy_file"), "仅复制纯文本")
+            act_qr = menu.addAction(create_menu_icon("qr_scan"), "生成二维码")
+            act_pin = menu.addAction(
+                create_menu_icon("pin_active" if it.pinned else "pin"),
+                "取消置顶" if it.pinned else "置顶",
+            )
+            act_del = menu.addAction(create_menu_icon("trash"), "删除")
             menu.addSeparator()
 
-        act_new = menu.addAction("➕ 新建文本...")
-        act_paste = menu.addAction("📥 粘贴剪贴板文本 (Ctrl+V)")
+        act_new = menu.addAction(create_menu_icon("plus"), "新建文本")
+        act_paste = menu.addAction(create_menu_icon("paste"), "粘贴剪贴板")
         act_clear_unpinned = act_clear_all = None
         unpinned_cnt = sum(1 for it in self.items if not it.pinned)
         if unpinned_cnt > 0 and unpinned_cnt < len(self.items):
-            act_clear_unpinned = menu.addAction(f"🧹 清空未置顶条目 ({unpinned_cnt})")
+            act_clear_unpinned = menu.addAction(create_menu_icon("trash"), f"清空未置顶 ({unpinned_cnt})")
         if len(self.items) > 0:
-            act_clear_all = menu.addAction("🗑️ 清空全部文本...")
+            act_clear_all = menu.addAction(create_menu_icon("trash"), "清空全部")
 
         self._context_menu_open = True
         self.auto_retract_timer.stop()
@@ -2803,33 +2775,35 @@ class TextDrawerWindow(QWidget):
         painter.drawLine(QPointF(cx, pill_rect.top() + inset), QPointF(cx, pill_rect.bottom() - inset))
 
     def _paint_drawer_glass(self, painter, left, top, right, bottom, radius):
-        for i, alpha in enumerate([4, 7, 11, 16, 22]):
-            offset = float(5 - i) * 1.3
-            sp = self._build_left_rounded_path(left - offset, top - offset + 1.0, right, bottom + offset + 1.0, radius + offset)
-            painter.fillPath(sp, QBrush(QColor(15, 23, 42, alpha)))
+        # 柔和扩散外阴影（等效 0 8px 24px rgba(0, 0, 0, 0.16)）
+        for spread, dy, alpha in ((7.2, 2.8, 4), (5.4, 2.1, 6), (3.6, 1.5, 8), (2.0, 0.9, 11), (1.0, 0.4, 13)):
+            sp = self._build_left_rounded_path(left - spread, top - spread * 0.45 + dy, right, bottom + spread * 0.85 + dy, radius + spread * 0.5)
+            painter.fillPath(sp, QBrush(QColor(0, 0, 0, alpha)))
 
         drawer_path = self._build_left_rounded_path(left, top, right, bottom, radius)
         painter.save()
         painter.setClipPath(drawer_path)
-        painter.fillPath(drawer_path, QBrush(QColor(235, 240, 248, 225)))
+        painter.fillPath(drawer_path, QBrush(QColor(255, 255, 255, 224)))
 
         if self._frosted_bg_pixmap and not self._frosted_bg_pixmap.isNull():
             bg_offset_x = self._frosted_bg_screen_x - self.x()
             bg_offset_y = self._frosted_bg_screen_y - self.y()
             painter.drawPixmap(int(bg_offset_x), int(bg_offset_y), self._frosted_bg_pixmap)
 
+        # 高明度半透明白色提亮层 rgba(255, 255, 255, 0.80 ~ 0.84)
         glass_sheen = QLinearGradient(0, top, 0, bottom)
-        glass_sheen.setColorAt(0.0, QColor(255, 255, 255, 116))
-        glass_sheen.setColorAt(0.5, QColor(250, 249, 247, 56))
-        glass_sheen.setColorAt(1.0, QColor(238, 236, 232, 86))
+        glass_sheen.setColorAt(0.0, QColor(255, 255, 255, 214))
+        glass_sheen.setColorAt(0.5, QColor(255, 255, 255, 204))
+        glass_sheen.setColorAt(1.0, QColor(250, 251, 253, 212))
         painter.fillRect(QRectF(left, top, right - left, bottom - top), QBrush(glass_sheen))
         painter.restore()
 
+        # 1px 半透明白色内高光 rgba(255, 255, 255, 0.55) + 极细外轮廓 rgba(0, 0, 0, 0.08)
         inner_path = self._build_left_rounded_path(left + 1.0, top + 1.0, right, bottom - 1.0, radius - 1.0)
-        painter.setPen(QPen(QColor(255, 255, 255, 210), 1.4))
+        painter.setPen(QPen(QColor(255, 255, 255, 140), 1.0))
         painter.drawPath(inner_path)
 
-        painter.setPen(QPen(QColor(100, 116, 139, 85), 1.0))
+        painter.setPen(QPen(QColor(0, 0, 0, 20), 1.0))
         painter.drawPath(drawer_path)
 
         # 左侧微握把提示（上下拖动顶栏或边框可调整抽屉停靠位置）

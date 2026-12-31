@@ -1576,25 +1576,25 @@ class TrimTimelineBar(QWidget):
             cp.addRoundedRect(cr, 5.0, 5.0)
 
             if is_dragging_this:
-                p.fillPath(cp, QBrush(QColor(0, 95, 184, 40)))
-                p.setPen(QPen(QColor("#005FB8"), 1.4, Qt.DashLine))
+                p.fillPath(cp, QBrush(QColor(65, 133, 241, 40)))
+                p.setPen(QPen(QColor("#4185F1"), 1.4, Qt.DashLine))
                 p.drawPath(cp)
                 continue
 
             if is_sel:
-                p.fillPath(cp, QBrush(QColor("#C7E0FC")))
-                p.setPen(QPen(QColor("#005FB8"), 2.0))
+                p.fillPath(cp, QBrush(QColor("#DCEAFE")))
+                p.setPen(QPen(QColor("#4185F1"), 2.0))
                 p.drawPath(cp)
             else:
-                p.fillPath(cp, QBrush(QColor("#E2EEFD")))
-                p.setPen(QPen(QColor("#93C5FD"), 1.1))
+                p.fillPath(cp, QBrush(QColor("#EFF5FF")))
+                p.setPen(QPen(QColor("#BBD6FC"), 1.1))
                 p.drawPath(cp)
 
             # Click dots belonging to this clip
             p.save()
             p.setClipPath(cp)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#005FB8"))
+            p.setBrush(QColor("#4185F1"))
             for cf in self._click_frames:
                 if c.src_start <= cf <= c.src_end:
                     frac = (cf - c.src_start) / float(max(1, c.frame_count - 1)) if c.frame_count > 1 else 0.5
@@ -1606,8 +1606,8 @@ class TrimTimelineBar(QWidget):
                 gw = min(self.EDGE_GRIP_W, cr.width() * 0.25)
                 l_rect = QRectF(cr.left(), cr.top(), gw, cr.height())
                 r_rect = QRectF(cr.right() - gw, cr.top(), gw, cr.height())
-                p.fillRect(l_rect, QColor("#005FB8"))
-                p.fillRect(r_rect, QColor("#005FB8"))
+                p.fillRect(l_rect, QColor("#4185F1"))
+                p.fillRect(r_rect, QColor("#4185F1"))
                 p.setPen(QPen(QColor("#FFFFFF"), 1.5, Qt.SolidLine, Qt.RoundCap))
                 p.drawLine(QPointF(l_rect.center().x(), cr.top() + 7.0), QPointF(l_rect.center().x(), cr.bottom() - 7.0))
                 p.drawLine(QPointF(r_rect.center().x(), cr.top() + 7.0), QPointF(r_rect.center().x(), cr.bottom() - 7.0))
@@ -1619,7 +1619,7 @@ class TrimTimelineBar(QWidget):
             text_r = cr.adjusted(inner_pad, 0, -inner_pad, 0)
             if text_r.width() >= 22.0:
                 label = f"片段 {idx + 1} · {dur_s:.1f}s" if text_r.width() >= 76.0 else (f"#{idx + 1} {dur_s:.1f}s" if text_r.width() >= 46.0 else f"#{idx + 1}")
-                p.setPen(QColor("#0B3B6B" if is_sel else "#1E40AF"))
+                p.setPen(QColor("#1E3A8A" if is_sel else "#2563EB"))
                 p.drawText(text_r, Qt.AlignCenter, label)
 
         # --- Drag-reorder ghost & bright blue insertion slot bar ---
@@ -1631,10 +1631,10 @@ class TrimTimelineBar(QWidget):
                 ix = tr.right()
             else:
                 ix = (rects[slot - 1].right() + rects[slot].left()) * 0.5
-            p.setPen(QPen(QColor("#005FB8"), 3.0, Qt.SolidLine, Qt.RoundCap))
+            p.setPen(QPen(QColor("#4185F1"), 3.0, Qt.SolidLine, Qt.RoundCap))
             p.drawLine(QPointF(ix, tr.top() - 4.0), QPointF(ix, tr.bottom() + 4.0))
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#005FB8"))
+            p.setBrush(QColor("#4185F1"))
             p.drawEllipse(QPointF(ix, tr.top() - 4.0), 3.5, 3.5)
             p.drawEllipse(QPointF(ix, tr.bottom() + 4.0), 3.5, 3.5)
 
@@ -1643,7 +1643,7 @@ class TrimTimelineBar(QWidget):
             gr = QRectF(gx, tr.top() + 2.0, ghost_w, tr.height() - 4.0)
             gp = QPainterPath()
             gp.addRoundedRect(gr, 5.0, 5.0)
-            p.fillPath(gp, QBrush(QColor(0, 95, 184, 195)))
+            p.fillPath(gp, QBrush(QColor(65, 133, 241, 205)))
             p.setPen(QColor("#FFFFFF"))
             p.drawText(gr, Qt.AlignCenter, f"移动 片段 {self._drag_clip_idx + 1}")
 
@@ -1686,8 +1686,8 @@ class TrimTimelineBar(QWidget):
                     p.drawPath(sp)
                     text_col = QColor("#FFFFFF")
                 else:
-                    p.fillPath(sp, QBrush(QColor(0, 95, 184, 185 if is_sel else 125)))
-                    p.setPen(QPen(QColor("#003E73" if is_sel else "#005FB8"), 2.0 if is_sel else 1.0))
+                    p.fillPath(sp, QBrush(QColor(65, 133, 241, 210 if is_sel else 145)))
+                    p.setPen(QPen(QColor("#2664CC" if is_sel else "#4185F1"), 2.0 if is_sel else 1.0))
                     p.drawPath(sp)
                     text_col = QColor("#FFFFFF")
 

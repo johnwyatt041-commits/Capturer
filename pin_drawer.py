@@ -36,6 +36,7 @@ from PyQt5.QtGui import (
     QPainter, QColor, QPen, QBrush, QPixmap, QImage, QImageReader, QFont, QFontDatabase,
     QPainterPath, QCursor, QLinearGradient, QDrag
 )
+from frosted_ui import RoundedMenu, create_menu_icon, MODERN_MENU_QSS
 
 SUPPORTED_DROP_IMAGE_EXTS = {
     '.png', '.jpg', '.jpeg', '.bmp', '.webp', '.gif', '.tif', '.tiff', '.ico', '.jfif'
@@ -1484,13 +1485,12 @@ class PinDrawerWindow(QWidget):
             blurred = cv2.GaussianBlur(blurred, (15, 15), 0)
             up = cv2.resize(blurred, (w, h), interpolation=cv2.INTER_CUBIC)
 
-            # 与 macOS 亮色冰晶毛玻璃基底 (RGB: 236, 241, 249) 进行光学混色
-            # 保留 62% 背景真实色彩透射 + 38% 冰晶磨砂柔光，彻底告别死黑，无论在白底还是暗底上都晶莹通透
+            # 与高通透浅白磨砂基底 (RGB: 248, 250, 252) 光学混色
             frost_tint = np.empty_like(up, dtype=np.uint8)
-            frost_tint[:, :, 0] = 236
-            frost_tint[:, :, 1] = 241
-            frost_tint[:, :, 2] = 249
-            blended = cv2.addWeighted(up, 0.62, frost_tint, 0.38, 0)
+            frost_tint[:, :, 0] = 248
+            frost_tint[:, :, 1] = 250
+            frost_tint[:, :, 2] = 252
+            blended = cv2.addWeighted(up, 0.66, frost_tint, 0.34, 0)
 
             out_qimg = QImage(blended.data, w, h, w * 3, QImage.Format_RGB888).copy()
             self._frosted_bg_pixmap = QPixmap.fromImage(out_qimg)
@@ -3074,60 +3074,36 @@ class PinDrawerWindow(QWidget):
                 target_idx = i
                 break
 
-        menu = QMenu(self)
-        menu.setStyleSheet("""
-            QMenu {
-                background-color: #FFFFFF;
-                border: 1px solid #E4E4E7;
-                border-radius: 10px;
-                padding: 5px;
-                font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
-                font-size: 12.5px;
-                color: #18181B;
-            }
-            QMenu::item {
-                padding: 6px 14px;
-                border-radius: 6px;
-            }
-            QMenu::item:selected {
-                background-color: #F4F4F5;
-                color: #09090B;
-            }
-            QMenu::separator {
-                height: 1px;
-                background: #ECECEF;
-                margin: 4px 8px;
-            }
-        """)
+        menu = RoundedMenu(self)
 
         act_extract = act_copy_img = act_copy_file = act_save = act_ocr = act_share_qr = act_del = None
         if target_idx is not None and 0 <= target_idx < len(self.items):
             item = self.items[target_idx]
             if item.is_video:
-                act_extract = menu.addAction("🎬 放到桌面视频贴图")
-                act_share_qr = menu.addAction("📲 扫码传视频 (二维码)")
-                act_copy_file = menu.addAction("📄 复制为视频文件")
-                act_save = menu.addAction("💾 另存视频为...")
-                act_del = menu.addAction("🗑️ 从抽屉移除")
+                act_extract = menu.addAction(create_menu_icon("pin"), "桌面贴图")
+                act_share_qr = menu.addAction(create_menu_icon("share_phone"), "扫码传视频")
+                act_copy_file = menu.addAction(create_menu_icon("copy_file"), "复制为视频文件")
+                act_save = menu.addAction(create_menu_icon("save"), "另存为...")
+                act_del = menu.addAction(create_menu_icon("trash"), "移出抽屉")
             else:
-                act_extract = menu.addAction("📌 放到桌面贴图")
-                act_share_qr = menu.addAction("📲 扫码传图 (二维码)")
-                act_copy_img = menu.addAction("📋 复制原图")
-                act_copy_file = menu.addAction("📄 复制为 PNG 文件")
-                act_save = menu.addAction("💾 另存为...")
+                act_extract = menu.addAction(create_menu_icon("pin"), "桌面贴图")
+                act_share_qr = menu.addAction(create_menu_icon("share_phone"), "扫码传图")
+                act_copy_img = menu.addAction(create_menu_icon("copy_image"), "复制原图")
+                act_copy_file = menu.addAction(create_menu_icon("copy_file"), "复制为 PNG 文件")
+                act_save = menu.addAction(create_menu_icon("save"), "另存为...")
                 if self.main_app and hasattr(self.main_app, "start_quick_ocr_session"):
-                    act_ocr = menu.addAction("🔤 OCR / 二维码识别")
-                act_del = menu.addAction("🗑️ 从抽屉移除")
+                    act_ocr = menu.addAction(create_menu_icon("ocr"), "文字识别")
+                act_del = menu.addAction(create_menu_icon("trash"), "移出抽屉")
             menu.addSeparator()
 
-        act_paste = menu.addAction("📥 粘贴剪贴板图片 (Ctrl+V)")
+        act_paste = menu.addAction(create_menu_icon("paste"), "粘贴剪贴板")
         act_stitch_v = act_stitch_h = act_clear_all = None
         img_count = sum(1 for it in self.items if not it.is_video)
         if img_count >= 2:
-            act_stitch_v = menu.addAction("🧩 全部纵向拼成长图")
-            act_stitch_h = menu.addAction("🧩 全部横向拼成组图")
+            act_stitch_v = menu.addAction(create_menu_icon("stitch_v"), "纵向拼长图")
+            act_stitch_h = menu.addAction(create_menu_icon("stitch_h"), "横向拼组图")
         if len(self.items) >= 1:
-            act_clear_all = menu.addAction("🧹 清空抽屉...")
+            act_clear_all = menu.addAction(create_menu_icon("trash"), "清空抽屉")
 
         self._context_menu_open = True
         self.auto_retract_timer.stop()
@@ -3328,33 +3304,35 @@ class PinDrawerWindow(QWidget):
         painter.drawLine(QPointF(cx, pill_rect.top() + 18), QPointF(cx, pill_rect.bottom() - 18))
 
     def _paint_drawer_glass(self, painter, left, top, right, bottom, radius):
-        for i, alpha in enumerate([4, 7, 11, 16, 22]):
-            offset = float(5 - i) * 1.3
-            sp = self._build_left_rounded_path(left - offset, top - offset + 1.0, right, bottom + offset + 1.0, radius + offset)
-            painter.fillPath(sp, QBrush(QColor(15, 23, 42, alpha)))
+        # 柔和扩散外阴影（等效 0 8px 24px rgba(0, 0, 0, 0.16)）
+        for spread, dy, alpha in ((7.2, 2.8, 4), (5.4, 2.1, 6), (3.6, 1.5, 8), (2.0, 0.9, 11), (1.0, 0.4, 13)):
+            sp = self._build_left_rounded_path(left - spread, top - spread * 0.45 + dy, right, bottom + spread * 0.85 + dy, radius + spread * 0.5)
+            painter.fillPath(sp, QBrush(QColor(0, 0, 0, alpha)))
 
         drawer_path = self._build_left_rounded_path(left, top, right, bottom, radius)
         painter.save()
         painter.setClipPath(drawer_path)
-        painter.fillPath(drawer_path, QBrush(QColor(235, 240, 248, 225)))
+        painter.fillPath(drawer_path, QBrush(QColor(255, 255, 255, 224)))
 
         if self._frosted_bg_pixmap and not self._frosted_bg_pixmap.isNull():
             bg_offset_x = self._frosted_bg_screen_x - self.x()
             bg_offset_y = getattr(self, '_frosted_bg_screen_y', self.y()) - self.y()
             painter.drawPixmap(int(bg_offset_x), int(bg_offset_y), self._frosted_bg_pixmap)
 
+        # 高明度半透明白色提亮层 rgba(255, 255, 255, 0.80 ~ 0.84)
         glass_sheen = QLinearGradient(0, top, 0, bottom)
-        glass_sheen.setColorAt(0.0, QColor(255, 255, 255, 112))
-        glass_sheen.setColorAt(0.5, QColor(250, 249, 247, 52))
-        glass_sheen.setColorAt(1.0, QColor(238, 236, 232, 82))
+        glass_sheen.setColorAt(0.0, QColor(255, 255, 255, 214))
+        glass_sheen.setColorAt(0.5, QColor(255, 255, 255, 204))
+        glass_sheen.setColorAt(1.0, QColor(250, 251, 253, 212))
         painter.fillRect(QRectF(left, top, right - left, bottom - top), QBrush(glass_sheen))
         painter.restore()
 
+        # 1px 半透明白色内高光 rgba(255, 255, 255, 0.55) + 极细外轮廓 rgba(0, 0, 0, 0.08)
         inner_path = self._build_left_rounded_path(left + 1.0, top + 1.0, right, bottom - 1.0, radius - 1.0)
-        painter.setPen(QPen(QColor(255, 255, 255, 210), 1.4))
+        painter.setPen(QPen(QColor(255, 255, 255, 140), 1.0))
         painter.drawPath(inner_path)
 
-        painter.setPen(QPen(QColor(100, 116, 139, 85), 1.0))
+        painter.setPen(QPen(QColor(0, 0, 0, 20), 1.0))
         painter.drawPath(drawer_path)
 
     def _paint_cards(self, painter, left, top, right, bottom, radius):
